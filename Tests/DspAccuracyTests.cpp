@@ -1,0 +1,469 @@
+#include "DSP/AudioAnalyzer.h"
+#include "DSP/MusicalTheory.h"
+#include "Audio/ProcessAudioEnumerator.h"
+#include "Audio/WindowsLoopbackCapture.h"
+
+#include <juce_core/juce_core.h>
+#include <cmath>
+#include <iostream>
+#include <random>
+#include <vector>
+
+namespace
+{
+
+constexpr double kTwoPi = 6.28318530717958647692;
+
+double midiToHz(double midi, double a4Hz = 440.0)
+{
+    return a4Hz * std::pow(2.0, (midi - 69.0) / 12.0);
+}
+
+void addChordAndBass(std::vector<float>& out,
+                     double sampleRate,
+                     double startSec,
+                     double durSec,
+                     const std::vector<int>& midiNotes,
+                     int bassMidi,
+                     double a4Hz,
+                     float gain)
+{
+    const int startSample = static_cast<int>(startSec * sampleRate);
+    const int numSamples = static_cast<int>(durSec * sampleRate);
+    const int endSample = std::min(static_cast<int>(out.size()), startSample + numSamples);
+
+    for (int i = startSample; i < endSample; ++i)
+    {
+        const double tLocal = static_cast<double>(i - startSample) / sampleRate;
+        const double env = std::min(1.0, tLocal / 0.025) *
+                           std::min(1.0, static_cast<double>(endSample - i) / (0.04 * sampleRate));
+
+        double sig = 0.0;
+        for (int m : midiNotes)
+        {
+            const double f = midiToHz(m, a4Hz);
+            // Rich harmonic pad (fundamental + 2nd + 3rd harmonic)
+            sig += 0.65 * std::sin(kTwoPi * f * tLocal)
+                 + 0.25 * std::sin(kTwoPi * 2.0 * f * tLocal)
+                 + 0.10 * std::sin(kTwoPi * 3.0 * f * tLocal);
+        }
+        sig /= static_cast<double>(std::max<size_t>(1, midiNotes.size()));
+
+        if (bassMidi >= 0)
+        {
+            const double bf = midiToHz(bassMidi, a4Hz);
+            sig += 0.85 * std::sin(kTwoPi * bf * tLocal)
+                 + 0.25 * std::sin(kTwoPi * 2.0 * bf * tLocal);
+        }
+
+        out[static_cast<size_t>(i)] += static_cast<float>(sig * env * gain);
+    }
+}
+
+void addKick(std::vector<float>& out, double sampleRate, double timeSec, float gain)
+{
+    const int start = static_cast<int>(timeSec * sampleRate);
+    const int len = static_cast<int>(0.18 * sampleRate);
+    const int end = std::min(static_cast<int>(out.size()), start + len);
+    double phase = 0.0;
+
+    for (int i = start; i < end; ++i)
+    {
+        const double t = static_cast<double>(i - start) / sampleRate;
+        const double freq = 48.0 + 95.0 * std::exp(-t * 36.0);
+        phase += kTwoPi * freq / sampleRate;
+        const double env = std::exp(-t * 16.0);
+        out[static_cast<size_t>(i)] += static_cast<float>(std::sin(phase) * env * gain);
+    }
+}
+
+void addSnareOrHat(std::vector<float>& out, double sampleRate, double timeSec, bool isSnare, float gain, std::mt19937& rng)
+{
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const int start = static_cast<int>(timeSec * sampleRate);
+    const int len = static_cast<int>((isSnare ? 0.12 : 0.04) * sampleRate);
+    const int end = std::min(static_cast<int>(out.size()), start + len);
+
+    float prev = 0.0f;
+    for (int i = start; i < end; ++i)
+    {
+        const double t = static_cast<double>(i - start) / sampleRate;
+        const double env = std::exp(-t * (isSnare ? 22.0 : 55.0));
+        const float noise = dist(rng);
+        // Simple highpass for hats, body + noise for snare
+        const float hp = noise - 0.85f * prev;
+        prev = noise;
+        double s = isSnare ? (0.45 * std::sin(kTwoPi * 190.0 * t) + 0.55 * noise) : hp;
+        out[static_cast<size_t>(i)] += static_cast<float>(s * env * gain);
+    }
+}
+
+std::vector<float> synthesizeSong(double sampleRate,
+                                  double durationSec,
+                                  double bpm,
+                                  const std::vector<std::pair<std::vector<int>, int>>& progression,
+                                  double a4Hz = 440.0,
+                                  bool halfTimeTrapDrums = false)
+{
+    std::vector<float> audio(static_cast<size_t>(durationSec * sampleRate), 0.0f);
+    std::mt19937 rng(42);
+
+    const double beatDur = 60.0 / bpm;
+    const double chordDur = beatDur * 2.0; // change chord every 2 beats
+    const int totalChords = static_cast<int>(std::ceil(durationSec / chordDur));
+
+    for (int c = 0; c < totalChords; ++c)
+    {
+        const auto& [notes, bass] = progression[static_cast<size_t>(c) % progression.size()];
+        addChordAndBass(audio, sampleRate, c * chordDur, chordDur, notes, bass, a4Hz, 0.28f);
+    }
+
+    const int totalBeats = static_cast<int>(durationSec / beatDur);
+    for (int b = 0; b < totalBeats; ++b)
+    {
+        const double t = b * beatDur;
+        if (halfTimeTrapDrums)
+        {
+            // Kick on 1, 2.5; snare on 3; hats on every 1/2 beat
+            if ((b % 4) == 0) addKick(audio, sampleRate, t, 0.55f);
+            if ((b % 4) == 1) addKick(audio, sampleRate, t + beatDur * 0.5, 0.45f);
+            if ((b % 4) == 2) addSnareOrHat(audio, sampleRate, t, true, 0.32f, rng);
+            addSnareOrHat(audio, sampleRate, t, false, 0.14f, rng);
+            addSnareOrHat(audio, sampleRate, t + beatDur * 0.5, false, 0.10f, rng);
+        }
+        else
+        {
+            // Four-on-the-floor kick + offbeat hat + snare on 2 & 4
+            addKick(audio, sampleRate, t, 0.55f);
+            if ((b % 2) == 1)
+                addSnareOrHat(audio, sampleRate, t, true, 0.30f, rng);
+            addSnareOrHat(audio, sampleRate, t + beatDur * 0.5, false, 0.15f, rng);
+        }
+    }
+
+    return audio;
+}
+
+glasskey::AnalysisSnapshot runOffline(double sampleRate, const std::vector<float>& audio)
+{
+    glasskey::MonoAudioRingBuffer rb;
+    glasskey::AudioAnalyzer analyzer(rb);
+    analyzer.prepareOffline(sampleRate);
+    analyzer.setAnalysisMode(glasskey::AnalysisMode::Continuous);
+
+    constexpr int blockSize = 512;
+    for (size_t offset = 0; offset < audio.size(); offset += blockSize)
+    {
+        const int count = static_cast<int>(std::min<size_t>(blockSize, audio.size() - offset));
+        analyzer.processOfflineBlock(audio.data() + offset, count);
+    }
+    return analyzer.getSnapshot();
+}
+
+} // namespace
+
+int main(int argc, char* argv[])
+{
+    int failures = 0;
+
+    auto check = [&](bool cond, const juce::String& label, const juce::String& detail)
+    {
+        if (cond)
+            std::cout << "[PASS] " << label << " -> " << detail << "\n";
+        else
+        {
+            std::cout << "[FAIL] " << label << " -> " << detail << "\n";
+            ++failures;
+        }
+    };
+
+    // 1. BPM tests across genres & sample rates
+    {
+        struct BpmCase { double sr; double bpm; bool trap; };
+        const std::vector<BpmCase> cases = {
+            { 48000.0,  92.0, false },
+            { 44100.0, 124.0, false },
+            { 48000.0, 128.0, false },
+            { 48000.0, 140.0, true  },
+            { 48000.0, 172.0, false },
+            { 96000.0, 128.0, false }
+        };
+
+        const std::vector<std::pair<std::vector<int>, int>> amProg = {
+            { { 57, 60, 64 }, 45 }, // Am
+            { { 53, 57, 60 }, 41 }, // F
+            { { 60, 64, 67 }, 48 }, // C
+            { { 55, 59, 62 }, 43 }  // G
+        };
+
+        for (const auto& tc : cases)
+        {
+            const auto audio = synthesizeSong(tc.sr, 12.0, tc.bpm, amProg, 440.0, tc.trap);
+            const auto snap = runOffline(tc.sr, audio);
+            const bool bpmExact = std::abs(snap.displayBpm - static_cast<float>(tc.bpm)) <= 0.8f;
+            const bool bpmHalfDouble = std::abs(snap.displayBpm * 2.0f - static_cast<float>(tc.bpm)) <= 0.8f ||
+                                       std::abs(snap.displayBpm * 0.5f - static_cast<float>(tc.bpm)) <= 0.8f;
+            const bool ok = snap.bpmValid && (tc.trap ? (bpmExact || bpmHalfDouble) : bpmExact);
+            check(ok,
+                  "BPM @" + juce::String(tc.sr, 0) + "Hz target=" + juce::String(tc.bpm, 1),
+                  "detected=" + juce::String(snap.displayBpm, 2) + " conf=" + juce::String(snap.bpmConfidence, 1) + "%");
+        }
+    }
+
+    // 2. Key tests including relative Major/Minor disambiguation and 432Hz tuning
+    {
+        struct KeyCase
+        {
+            juce::String name;
+            int expectedPc;
+            bool expectedMinor;
+            double a4Hz;
+            std::vector<std::pair<std::vector<int>, int>> prog;
+        };
+
+        const std::vector<KeyCase> keyCases = {
+            {
+                "A Minor (8A)", 9, true, 440.0,
+                {
+                    { { 57, 60, 64 }, 45 }, // Am / A2
+                    { { 53, 57, 60 }, 41 }, // F / F2
+                    { { 60, 64, 67 }, 48 }, // C / C3
+                    { { 57, 60, 64 }, 45 }  // Am / A2
+                }
+            },
+            {
+                "C Major (8B) vs rel Am", 0, false, 440.0,
+                {
+                    { { 60, 64, 67 }, 36 }, // C / C2
+                    { { 55, 59, 62 }, 43 }, // G / G2
+                    { { 57, 60, 64 }, 45 }, // Am / A2
+                    { { 60, 64, 67 }, 36 }  // C / C2
+                }
+            },
+            {
+                "F# Minor (11A)", 6, true, 440.0,
+                {
+                    { { 54, 57, 61 }, 42 }, // F#m / F#2
+                    { { 62, 66, 69 }, 38 }, // D / D2
+                    { { 57, 61, 64 }, 45 }, // A / A2
+                    { { 52, 56, 59 }, 40 }  // E / E2
+                }
+            },
+            {
+                "Eb Major (5B) vs rel Cm", 3, false, 440.0,
+                {
+                    { { 63, 67, 70 }, 39 }, // Eb / Eb2
+                    { { 58, 62, 65 }, 46 }, // Bb / Bb2
+                    { { 60, 63, 67 }, 48 }, // Cm / C3
+                    { { 63, 67, 70 }, 39 }  // Eb / Eb2
+                }
+            },
+            {
+                "G Minor (6A) @ 432Hz", 7, true, 432.0,
+                {
+                    { { 55, 58, 62 }, 43 }, // Gm / G2
+                    { { 63, 67, 70 }, 39 }, // Eb / Eb2
+                    { { 58, 62, 65 }, 46 }, // Bb / Bb2
+                    { { 62, 65, 69 }, 38 }  // Dm / D2
+                }
+            }
+        };
+
+        for (const auto& kc : keyCases)
+        {
+            const auto audio = synthesizeSong(48000.0, 11.0, 122.0, kc.prog, kc.a4Hz, false);
+            const auto snap = runOffline(48000.0, audio);
+            const bool keyOk = snap.keyValid && (snap.pitchClass == kc.expectedPc) && (snap.isMinor == kc.expectedMinor);
+            const bool tuneOk = std::abs(snap.tuningHz - static_cast<float>(kc.a4Hz)) <= 4.0f;
+            check(keyOk && tuneOk,
+                  "Key " + kc.name,
+                  "detected=" + snap.keyName + " (" + snap.camelot + "), conf=" + juce::String(snap.keyConfidence, 1) +
+                  "%, tuning=" + juce::String(snap.tuningHz, 1) + "Hz");
+        }
+    }
+
+    // 3. Silence hold, track change, and history logging
+    {
+        const std::vector<std::pair<std::vector<int>, int>> amProg = {
+            { { 57, 60, 64 }, 45 }, { { 53, 57, 60 }, 41 }, { { 60, 64, 67 }, 48 }, { { 57, 60, 64 }, 45 }
+        };
+        const std::vector<std::pair<std::vector<int>, int>> dmProg = {
+            { { 62, 65, 69 }, 38 }, { { 58, 62, 65 }, 46 }, { { 60, 64, 67 }, 48 }, { { 62, 65, 69 }, 38 }
+        };
+
+        const auto track1 = synthesizeSong(48000.0, 6.0, 120.0, amProg, 440.0, false);
+        const std::vector<float> silence(static_cast<size_t>(3.0 * 48000.0), 0.0f);
+        const auto track2 = synthesizeSong(48000.0, 7.0, 134.0, dmProg, 440.0, false);
+
+        glasskey::MonoAudioRingBuffer rb;
+        glasskey::AudioAnalyzer analyzer(rb);
+        analyzer.prepareOffline(48000.0);
+        analyzer.setAnalysisMode(glasskey::AnalysisMode::Continuous);
+        analyzer.setCurrentSourceLabel("Google Chrome");
+
+        auto feed = [&](const std::vector<float>& v)
+        {
+            for (size_t off = 0; off < v.size(); off += 512)
+                analyzer.processOfflineBlock(v.data() + off, static_cast<int>(std::min<size_t>(512, v.size() - off)));
+        };
+
+        feed(track1);
+        feed(silence);
+        const auto heldSnap = analyzer.getSnapshot();
+        const bool heldOk = heldSnap.isHeldAfterSilence && heldSnap.keyValid && heldSnap.pitchClass == 9 && heldSnap.isMinor;
+
+        feed(track2);
+        const auto nextSnap = analyzer.getSnapshot();
+        const auto hist = analyzer.getHistory();
+        const bool switchOk = nextSnap.trackGenerationId > heldSnap.trackGenerationId &&
+                              nextSnap.keyValid && nextSnap.pitchClass == 2 && nextSnap.isMinor &&
+                              std::abs(nextSnap.displayBpm - 134.0f) <= 1.0f &&
+                              !hist.empty();
+
+        check(heldOk && switchOk,
+              "Silence Hold + Auto Track Switch + History",
+              "heldKey=" + heldSnap.keyName + ", nextKey=" + nextSnap.keyName +
+              ", nextBpm=" + juce::String(nextSnap.displayBpm, 1) +
+              ", historyCount=" + juce::String(static_cast<int>(hist.size())));
+    }
+
+    // 3b. Live Chord & Bass detection accuracy check
+    {
+        std::vector<float> chordAudio(static_cast<size_t>(2.0 * 48000.0), 0.0f);
+        addChordAndBass(chordAudio, 48000.0, 0.0, 2.0, { 57, 60, 64, 67 }, 45, 440.0, 0.32f); // Am7
+        const auto snap = runOffline(48000.0, chordAudio);
+        const bool chordOk = (snap.chordName == "Am7" || snap.chordName == "Am") && snap.bassPitchClass == 9;
+        check(chordOk,
+              "Live Chord + Bass Detection (Am7 / A)",
+              "chord=" + snap.chordName + ", bassPc=" + juce::String(snap.bassPitchClass));
+    }
+
+    // 3c. Windowed Detect (12s) -> Conclusion Lock Stability Test
+    {
+        const std::vector<std::pair<std::vector<int>, int>> fSharpProg = {
+            { { 54, 57, 61 }, 42 }, { { 59, 62, 66 }, 47 }, { { 61, 64, 68 }, 49 }, { { 54, 57, 61 }, 42 }
+        };
+        const std::vector<std::pair<std::vector<int>, int>> amProg = {
+            { { 57, 60, 64 }, 45 }, { { 53, 57, 60 }, 41 }, { { 60, 64, 67 }, 48 }, { { 57, 60, 64 }, 45 }
+        };
+
+        const auto song1 = synthesizeSong(48000.0, 12.6, 128.0, fSharpProg, 440.0, false);
+        const auto song2 = synthesizeSong(48000.0, 12.6, 92.0, amProg, 440.0, false);
+
+        glasskey::MonoAudioRingBuffer rb;
+        glasskey::AudioAnalyzer analyzer(rb);
+        analyzer.prepareOffline(48000.0);
+        analyzer.setDetectDurationSeconds(12.0f);
+        analyzer.setCurrentSourceLabel("Google Chrome");
+
+        auto feedSlice = [&](const std::vector<float>& buf, size_t startSample, size_t endSample)
+        {
+            for (size_t off = startSample; off < endSample; off += 512)
+                analyzer.processOfflineBlock(buf.data() + off, static_cast<int>(std::min<size_t>(512, endSample - off)));
+        };
+
+        // Feeding audio before Detect is clicked should stay Ready without changing Key/BPM.
+        feedSlice(song1, 0, static_cast<size_t>(2.0 * 48000.0));
+        const auto readySnap = analyzer.getSnapshot();
+        const bool readyOk = (readySnap.phase == glasskey::DetectionPhase::Ready) && !readySnap.keyValid && !readySnap.bpmValid;
+
+        // Click Detect -> analyze 6s (halfway) -> analyze remaining 6.6s -> Concluded!
+        analyzer.startDetection();
+        const auto waitSnap = analyzer.getSnapshot();
+        feedSlice(song1, 0, static_cast<size_t>(6.0 * 48000.0));
+        const auto midSnap = analyzer.getSnapshot();
+        feedSlice(song1, static_cast<size_t>(6.0 * 48000.0), song1.size());
+        const auto concluded1 = analyzer.getSnapshot();
+
+        // Feed 8s of a completely different track WITHOUT clicking Detect again -> conclusion MUST remain locked!
+        feedSlice(song2, 0, static_cast<size_t>(8.0 * 48000.0));
+        const auto stillLocked = analyzer.getSnapshot();
+
+        // Click Detect again -> concludes on Song 2 (A Minor @ 92 BPM)
+        analyzer.startDetection();
+        feedSlice(song2, 0, song2.size());
+        const auto concluded2 = analyzer.getSnapshot();
+
+        const bool ok1 = readyOk &&
+                         waitSnap.phase == glasskey::DetectionPhase::WaitingForAudio &&
+                         midSnap.phase == glasskey::DetectionPhase::Detecting &&
+                         midSnap.detectProgress > 0.40f && midSnap.detectProgress < 0.65f &&
+                         concluded1.phase == glasskey::DetectionPhase::Concluded &&
+                         concluded1.keyValid && concluded1.pitchClass == 6 && concluded1.isMinor &&
+                         std::abs(concluded1.displayBpm - 128.0f) <= 0.8f;
+
+        const bool stayOk = stillLocked.phase == glasskey::DetectionPhase::Concluded &&
+                            stillLocked.pitchClass == concluded1.pitchClass &&
+                            stillLocked.isMinor == concluded1.isMinor &&
+                            std::abs(stillLocked.displayBpm - concluded1.displayBpm) < 0.01f;
+
+        const bool ok2 = concluded2.phase == glasskey::DetectionPhase::Concluded &&
+                         concluded2.keyValid && concluded2.pitchClass == 9 && concluded2.isMinor &&
+                         std::abs(concluded2.displayBpm - 92.0f) <= 0.8f &&
+                         analyzer.getHistory().size() >= 2;
+
+        check(ok1 && stayOk && ok2,
+              "Windowed Detect (12s) -> Conclusion Lock & Re-Detect",
+              "concluded1=" + concluded1.keyName + " " + juce::String(concluded1.displayBpm, 1) + " BPM" +
+              ", lockedAfterOtherSong=" + stillLocked.keyName + " " + juce::String(stillLocked.displayBpm, 1) + " BPM" +
+              ", concluded2=" + concluded2.keyName + " " + juce::String(concluded2.displayBpm, 1) + " BPM");
+    }
+
+    // 4. Windows audio enumeration & loopback capture lifecycle smoke check
+    {
+        const auto devices = glasskey::ProcessAudioEnumerator::enumerateOutputDevices();
+        const auto apps = glasskey::ProcessAudioEnumerator::enumerateAudioApps();
+
+        std::cout << "[INFO] Output devices found: " << devices.size() << "\n";
+        for (const auto& d : devices)
+            std::cout << "  - " << d.name << (d.isDefault ? " [DEFAULT]" : "") << "\n";
+
+        std::cout << "[INFO] Audio apps/browsers found: " << apps.size() << "\n";
+        for (const auto& a : apps)
+            std::cout << "  - " << a.displayName << " (" << a.exeName << ", pid=" << a.rootPid
+                      << (a.isBrowser ? ", Browser" : "") << (a.isAudioActive ? ", Active" : "") << ")\n";
+
+        glasskey::MonoAudioRingBuffer rb;
+        glasskey::WindowsLoopbackCapture capture(rb);
+        capture.setSourceMode(glasskey::AudioSourceMode::SystemLoopback);
+        capture.start();
+        juce::Thread::sleep(250);
+        const auto stSys = capture.getStatus();
+        capture.setSourceMode(glasskey::AudioSourceMode::AutoBrowser);
+        juce::Thread::sleep(250);
+        const auto stBrowser = capture.getStatus();
+        capture.stop();
+
+        check(!devices.empty() && stSys.isRunning,
+              "Windows Loopback Capture Smoke Test",
+              "sys=" + stSys.activeSourceName + " (" + stSys.detailMessage + "), autoBrowser=" +
+              stBrowser.activeSourceName + " (" + stBrowser.detailMessage + ")");
+    }
+
+    if (argc > 1 && juce::String(argv[1]) == "--probe-live")
+    {
+        std::cout << "[INFO] Running 4s live capture probe...\n";
+        glasskey::MonoAudioRingBuffer rb;
+        glasskey::WindowsLoopbackCapture cap(rb);
+        glasskey::AudioAnalyzer analyzer(rb);
+        cap.setSourceMode(glasskey::AudioSourceMode::AutoBrowser);
+        cap.start();
+        analyzer.startAnalyzer();
+        for (int i = 0; i < 8; ++i)
+        {
+            juce::Thread::sleep(500);
+            const auto st = cap.getStatus();
+            const auto sn = analyzer.getSnapshot();
+            std::cout << "  t=" << (i + 1) * 0.5 << "s src=" << st.activeSourceName
+                      << " isolated=" << (st.isProcessIsolated ? "Y" : "N")
+                      << " rms=" << sn.rmsLevel
+                      << " key=" << sn.keyName
+                      << " bpm=" << sn.displayBpm << "\n";
+        }
+        analyzer.stopAnalyzer();
+        cap.stop();
+    }
+
+    std::cout << "\nTotal failures: " << failures << "\n";
+    return failures == 0 ? 0 : 1;
+}

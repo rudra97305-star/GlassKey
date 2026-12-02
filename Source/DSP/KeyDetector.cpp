@@ -1,0 +1,606 @@
+#include "KeyDetector.h"
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+
+namespace glasskey
+{
+
+namespace
+{
+
+constexpr double kPi = 3.14159265358979323846;
+
+// Krumhansl-Kessler (1990) profiles
+constexpr double kKKMajor[12] = { 6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88 };
+constexpr double kKKMinor[12] = { 6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17 };
+
+// Temperley (2001/2004) Major & Pop/Natural-Minor adapted profiles
+constexpr double kTempMajor[12] = { 5.0, 2.0, 3.5, 2.0, 4.5, 4.0, 2.0, 4.5, 2.0, 3.5, 1.5, 4.0 };
+constexpr double kTempMinor[12] = { 5.0, 2.0, 3.5, 4.5, 2.0, 4.0, 2.0, 4.5, 3.5, 2.0, 3.6, 2.5 };
+
+// Sha'ath EDMA (Electronic/Pop/Urban) profiles
+constexpr double kEdmaMajor[12] = { 1.00, 0.29, 0.50, 0.27, 0.67, 0.55, 0.31, 0.78, 0.34, 0.56, 0.35, 0.48 };
+constexpr double kEdmaMinor[12] = { 1.00, 0.30, 0.52, 0.78, 0.28, 0.56, 0.30, 0.76, 0.58, 0.32, 0.60, 0.32 };
+
+std::array<double, 12> normalizeProfile(const double* src)
+{
+    std::array<double, 12> out {};
+    double mean = 0.0;
+    for (int i = 0; i < 12; ++i)
+        mean += src[i];
+    mean /= 12.0;
+
+    double var = 0.0;
+    for (int i = 0; i < 12; ++i)
+    {
+        out[i] = src[i] - mean;
+        var += out[i] * out[i];
+    }
+    const double norm = std::sqrt(std::max(1e-12, var));
+    for (int i = 0; i < 12; ++i)
+        out[i] /= norm;
+    return out;
+}
+
+struct CombinedProfiles
+{
+    std::array<double, 12> majorProfile;
+    std::array<double, 12> minorProfile;
+};
+
+const CombinedProfiles& getProfiles()
+{
+    static const CombinedProfiles profiles = []()
+    {
+        const auto kkMaj = normalizeProfile(kKKMajor);
+        const auto kkMin = normalizeProfile(kKKMinor);
+        const auto tMaj  = normalizeProfile(kTempMajor);
+        const auto tMin  = normalizeProfile(kTempMinor);
+        const auto eMaj  = normalizeProfile(kEdmaMajor);
+        const auto eMin  = normalizeProfile(kEdmaMinor);
+
+        std::array<double, 12> maj {};
+        std::array<double, 12> min {};
+        for (int i = 0; i < 12; ++i)
+        {
+            maj[i] = 0.60 * eMaj[i] + 0.25 * tMaj[i] + 0.15 * kkMaj[i];
+            min[i] = 0.60 * eMin[i] + 0.25 * tMin[i] + 0.15 * kkMin[i];
+        }
+        return CombinedProfiles { normalizeProfile(maj.data()), normalizeProfile(min.data()) };
+    }();
+    return profiles;
+}
+
+struct ChordTemplate
+{
+    const char* suffix;
+    std::array<int, 4> intervals;
+    int count;
+    float complexityPenalty;
+};
+
+constexpr std::array<ChordTemplate, 8> kChordTemplates {{
+    { "",     { 0, 4, 7, -1 }, 3, 0.00f },
+    { "m",    { 0, 3, 7, -1 }, 3, 0.00f },
+    { "5",    { 0, 7, -1, -1 }, 2, 0.08f },
+    { "sus2", { 0, 2, 7, -1 }, 3, 0.05f },
+    { "sus4", { 0, 5, 7, -1 }, 3, 0.05f },
+    { "dim",  { 0, 3, 6, -1 }, 3, 0.07f },
+    { "m7",   { 0, 3, 7, 10 }, 4, 0.04f },
+    { "maj7", { 0, 4, 7, 11 }, 4, 0.04f }
+}};
+
+} // namespace
+
+KeyDetector::KeyDetector()
+{
+    window.resize(kFftSize, 0.0f);
+    // Blackman-Harris / Hann hybrid window gives crisp sidelobe rejection for bass resolution.
+    for (int i = 0; i < kFftSize; ++i)
+        window[i] = 0.5f * (1.0f - std::cos(2.0f * static_cast<float>(kPi) * static_cast<float>(i) / static_cast<float>(kFftSize - 1)));
+
+    fftBuffer.resize(static_cast<size_t>(kFftSize) * 2, 0.0f);
+    magnitudes.resize(static_cast<size_t>(kFftSize / 2) + 1, 0.0f);
+    reset();
+}
+
+void KeyDetector::prepare(double sampleRate)
+{
+    if (sampleRate > 8000.0)
+        sampleRateHz = sampleRate;
+    reset();
+}
+
+void KeyDetector::reset()
+{
+    accumulatedMidChroma.fill(0.0);
+    accumulatedBassChroma.fill(0.0);
+    initialBassAnchor.fill(0.0);
+    shortTermChroma.fill(0.0);
+    shortTermBass.fill(0.0);
+    smoothedKeyScores.fill(0.0);
+    tuningHistogram.fill(0.0);
+    currentCentsOffset = 0.0f;
+    currentTuningHz = 440.0f;
+    totalTonalWeight = 0.0;
+    framesSinceTrackReset = 0;
+    pendingTrackChange = false;
+    latestOutput = KeyAnalysisOutput {};
+}
+
+void KeyDetector::decayForTrackChange()
+{
+    for (int i = 0; i < 12; ++i)
+    {
+        accumulatedMidChroma[i] *= 0.12;
+        accumulatedBassChroma[i] *= 0.12;
+        initialBassAnchor[i] *= 0.10;
+    }
+    for (double& s : smoothedKeyScores)
+        s *= 0.25;
+    totalTonalWeight *= 0.15;
+    framesSinceTrackReset = 0;
+}
+
+void KeyDetector::processFrame(const float* timeDomainSamples, int numSamples)
+{
+    if (timeDomainSamples == nullptr || numSamples < kFftSize)
+        return;
+
+    std::fill(fftBuffer.begin(), fftBuffer.end(), 0.0f);
+    for (int i = 0; i < kFftSize; ++i)
+        fftBuffer[i] = timeDomainSamples[i] * window[i];
+
+    fft.performRealOnlyForwardTransform(fftBuffer.data(), true);
+
+    const int numBins = kFftSize / 2;
+    for (int k = 0; k <= numBins; ++k)
+    {
+        const float re = fftBuffer[2 * k];
+        const float im = fftBuffer[2 * k + 1];
+        magnitudes[k] = std::sqrt(re * re + im * im);
+    }
+
+    analyzeSpectrum();
+}
+
+void KeyDetector::updateTuningEstimate(const float* mag, int maxBin)
+{
+    const double binHz = sampleRateHz / static_cast<double>(kFftSize);
+    const int minBin = std::max(2, static_cast<int>(110.0 / binHz));
+    const int upperBin = std::min(maxBin - 1, static_cast<int>(1200.0 / binHz));
+
+    for (double& v : tuningHistogram)
+        v *= 0.985;
+
+    for (int k = minBin; k <= upperBin; ++k)
+    {
+        const float m0 = mag[k - 1];
+        const float m1 = mag[k];
+        const float m2 = mag[k + 1];
+        if (m1 <= m0 || m1 <= m2 || m1 < 0.5f)
+            continue;
+
+        const float denom = m0 - 2.0f * m1 + m2;
+        float delta = 0.0f;
+        if (std::abs(denom) > 1e-12f)
+            delta = std::clamp(0.5f * (m0 - m2) / denom, -0.5f, 0.5f);
+
+        const double freq = (static_cast<double>(k) + delta) * binHz;
+        if (freq < 90.0)
+            continue;
+
+        const double midi = 69.0 + 12.0 * std::log2(freq / 440.0);
+        double dev = midi - std::round(midi); // [-0.5, 0.5] semitones
+        int bin = static_cast<int>(std::floor((dev + 0.5) * static_cast<double>(kTuningBins)));
+        bin = std::clamp(bin, 0, kTuningBins - 1);
+        tuningHistogram[bin] += static_cast<double>(m1);
+    }
+
+    double sumWeight = 0.0;
+    double bestVal = 0.0;
+    int bestIdx = kTuningBins / 2;
+    for (int i = 0; i < kTuningBins; ++i)
+    {
+        sumWeight += tuningHistogram[i];
+        // Smooth circular 3-bin window
+        const double smooth = tuningHistogram[(i + kTuningBins - 1) % kTuningBins] * 0.5 +
+                              tuningHistogram[i] +
+                              tuningHistogram[(i + 1) % kTuningBins] * 0.5;
+        if (smooth > bestVal)
+        {
+            bestVal = smooth;
+            bestIdx = i;
+        }
+    }
+
+    if (sumWeight > 2.0)
+    {
+        const float estCents = (static_cast<float>(bestIdx) + 0.5f) - 50.0f;
+        currentCentsOffset = 0.90f * currentCentsOffset + 0.10f * estCents;
+        currentTuningHz = 440.0f * std::pow(2.0f, currentCentsOffset / 1200.0f);
+    }
+}
+
+void KeyDetector::analyzeSpectrum()
+{
+    const double binHz = sampleRateHz / static_cast<double>(kFftSize);
+    const int numBins = kFftSize / 2;
+
+    updateTuningEstimate(magnitudes.data(), numBins);
+
+    // Measure harmonic vs percussive/noise prominence via spectral flatness in 200..3600 Hz.
+    const int flatStart = std::max(2, static_cast<int>(200.0 / binHz));
+    const int flatEnd = std::min(numBins - 1, static_cast<int>(3600.0 / binHz));
+    double logSum = 0.0;
+    double linSum = 0.0;
+    int flatCount = 0;
+    for (int k = flatStart; k <= flatEnd; ++k)
+    {
+        const double p = static_cast<double>(magnitudes[k]) * static_cast<double>(magnitudes[k]) + 1e-18;
+        logSum += std::log(p);
+        linSum += p;
+        ++flatCount;
+    }
+
+    const double geomMean = std::exp(logSum / std::max(1, flatCount));
+    const double arithMean = linSum / std::max(1, flatCount);
+    const double flatness = std::clamp(geomMean / std::max(1e-18, arithMean), 0.0, 1.0);
+    // Low flatness (< 0.15) = strong tonal harmonics; high flatness (> 0.42) = drum/noise burst.
+    const double tonalGate = std::clamp((0.42 - flatness) / 0.32, 0.02, 1.0);
+
+    std::array<double, 12> frameMid {};
+    std::array<double, 12> frameBass {};
+
+    const int lowBin = std::max(2, static_cast<int>(40.0 / binHz));
+    const int highBin = std::min(numBins - 1, static_cast<int>(3800.0 / binHz));
+
+    // Peak-based frequency mapping prevents low-frequency bin leakage and resolves bass semitones accurately.
+    for (int k = lowBin; k <= highBin; ++k)
+    {
+        const float m0 = magnitudes[k - 1];
+        const float m1 = magnitudes[k];
+        const float m2 = magnitudes[k + 1];
+
+        const double rawFreq = static_cast<double>(k) * binHz;
+        const bool isPeak = (m1 > m0 && m1 >= m2);
+
+        // Below 240 Hz require strict spectral peaks; above 240 Hz use peaks strongly + mild continuum for dense pads.
+        if (!isPeak && rawFreq < 240.0)
+            continue;
+
+        float interpDelta = 0.0f;
+        if (isPeak)
+        {
+            const float denom = m0 - 2.0f * m1 + m2;
+            if (std::abs(denom) > 1e-12f)
+                interpDelta = std::clamp(0.5f * (m0 - m2) / denom, -0.5f, 0.5f);
+        }
+
+        const double freq = (static_cast<double>(k) + interpDelta) * binHz;
+        if (freq < 40.0 || freq > 3800.0)
+            continue;
+
+        const double midi = 69.0 + 12.0 * std::log2(freq / static_cast<double>(currentTuningHz));
+        const int nearestMidi = static_cast<int>(std::round(midi));
+        const double centsErr = std::abs(midi - static_cast<double>(nearestMidi));
+        if (centsErr > 0.36)
+            continue;
+
+        const int pc = ((nearestMidi % 12) + 12) % 12;
+        const double sharpWeight = std::exp(-0.5 * std::pow(centsErr / 0.16, 2.0));
+        const double amp = std::pow(static_cast<double>(m1), 0.75) * (isPeak ? 1.0 : 0.16) * sharpWeight;
+
+        if (freq < 155.0)
+        {
+            // Attenuate sub-54Hz thump where kick drums concentrate.
+            const double subWeight = (freq < 54.0) ? 0.25 : 1.0;
+            frameBass[pc] += amp * subWeight;
+        }
+        else
+        {
+            frameMid[pc] += amp;
+        }
+    }
+
+    // Normalize per-frame energy to detect frame signal strength without over-weighting loud drops.
+    const double midEnergy = std::accumulate(frameMid.begin(), frameMid.end(), 0.0);
+    const double bassEnergy = std::accumulate(frameBass.begin(), frameBass.end(), 0.0);
+    const double frameEnergy = midEnergy + bassEnergy;
+
+    if (frameEnergy < 0.02)
+    {
+        for (int i = 0; i < 12; ++i)
+        {
+            shortTermChroma[i] *= 0.86;
+            shortTermBass[i] *= 0.86;
+        }
+        latestOutput.tonalStrength = 0.0f;
+        detectChordAndActiveNotes();
+        return;
+    }
+
+    // Check cosine distance between current 1s energy and accumulated key chroma to catch sudden track switches.
+    double dotProd = 0.0;
+    double normA = 0.0;
+    double normB = 0.0;
+    for (int i = 0; i < 12; ++i)
+    {
+        const double st = shortTermChroma[i] + shortTermBass[i] * 0.6;
+        const double lt = accumulatedMidChroma[i] + accumulatedBassChroma[i] * 0.6;
+        dotProd += st * lt;
+        normA += st * st;
+        normB += lt * lt;
+    }
+    const double sim = (normA > 1e-8 && normB > 1e-8) ? (dotProd / (std::sqrt(normA) * std::sqrt(normB))) : 1.0;
+
+    // Short-term chroma (~0.38s half-life at ~23.4 fps)
+    constexpr double kShortDecay = 0.80;
+    // Long-term chroma (~12s window, adaptive faster start during first 3 seconds)
+    const double longDecay = (framesSinceTrackReset < 60) ? 0.94 : 0.992;
+
+    const double invMidScale = 1.0 / std::max(1e-6, midEnergy + 0.25 * bassEnergy);
+    const double invBassScale = 1.0 / std::max(1e-6, bassEnergy);
+    const double frameWeight = tonalGate * std::min(1.5, std::sqrt(frameEnergy));
+    const bool hasBassNow = (bassEnergy > frameEnergy * 0.04);
+
+    for (int i = 0; i < 12; ++i)
+    {
+        const double normMid = frameMid[i] * invMidScale;
+        const double normBass = hasBassNow ? (frameBass[i] * invBassScale) : 0.0;
+
+        shortTermChroma[i] = shortTermChroma[i] * kShortDecay + (normMid + normBass * 0.35) * (1.0 - kShortDecay);
+        shortTermBass[i]   = shortTermBass[i] * kShortDecay + normBass * (1.0 - kShortDecay);
+
+        accumulatedMidChroma[i]  = accumulatedMidChroma[i] * longDecay + normMid * frameWeight * (1.0 - longDecay);
+        if (hasBassNow)
+        {
+            accumulatedBassChroma[i] = accumulatedBassChroma[i] * longDecay + normBass * frameWeight * (1.0 - longDecay);
+            if (framesSinceTrackReset < 22)
+                initialBassAnchor[i] += normBass * frameWeight;
+        }
+    }
+
+    totalTonalWeight = totalTonalWeight * longDecay + frameWeight * (1.0 - longDecay);
+    ++framesSinceTrackReset;
+
+    if (framesSinceTrackReset > 80 && sim < 0.42 && tonalGate > 0.45)
+        pendingTrackChange = true;
+
+    // Expose normalized chroma vectors to UI.
+    double maxMid = 1e-9;
+    double maxBass = 1e-9;
+    double maxInst = 1e-9;
+    for (int i = 0; i < 12; ++i)
+    {
+        maxMid = std::max(maxMid, accumulatedMidChroma[i]);
+        maxBass = std::max(maxBass, accumulatedBassChroma[i]);
+        maxInst = std::max(maxInst, shortTermChroma[i]);
+    }
+    for (int i = 0; i < 12; ++i)
+    {
+        latestOutput.smoothedChroma[i] = static_cast<float>(accumulatedMidChroma[i] / maxMid);
+        latestOutput.bassChroma[i]     = static_cast<float>(accumulatedBassChroma[i] / maxBass);
+        latestOutput.instantChroma[i]  = static_cast<float>(shortTermChroma[i] / maxInst);
+    }
+
+    latestOutput.tuningHz = currentTuningHz;
+    latestOutput.centsOffset = currentCentsOffset;
+    latestOutput.tonalStrength = static_cast<float>(tonalGate);
+    latestOutput.trackChangeDetected = pendingTrackChange;
+    pendingTrackChange = false;
+
+    classifyKey();
+    detectChordAndActiveNotes();
+}
+
+void KeyDetector::classifyKey()
+{
+    std::array<double, 12> blended {};
+    double midSum = 0.0;
+    double bassSum = 0.0;
+    double anchorSum = 0.0;
+    for (int i = 0; i < 12; ++i)
+    {
+        midSum += accumulatedMidChroma[i];
+        bassSum += accumulatedBassChroma[i];
+        anchorSum += initialBassAnchor[i];
+    }
+
+    const double midNormInv = (midSum > 1e-6) ? (1.0 / midSum) : 0.0;
+    const double bassNormInv = (bassSum > 1e-6) ? (1.0 / bassSum) : 0.0;
+    const double anchorNormInv = (anchorSum > 1e-6) ? (1.0 / anchorSum) : 0.0;
+
+    for (int i = 0; i < 12; ++i)
+        blended[i] = accumulatedMidChroma[i] * midNormInv + 0.35 * (accumulatedBassChroma[i] * bassNormInv);
+
+    double mean = std::accumulate(blended.begin(), blended.end(), 0.0) / 12.0;
+    double var = 0.0;
+    for (int i = 0; i < 12; ++i)
+    {
+        blended[i] -= mean;
+        var += blended[i] * blended[i];
+    }
+    if (var < 1e-12)
+        return;
+
+    const double norm = std::sqrt(var);
+    for (int i = 0; i < 12; ++i)
+        blended[i] /= norm;
+
+    const auto& profiles = getProfiles();
+
+    struct ScoreEntry
+    {
+        int index;
+        double score;
+    };
+    std::array<ScoreEntry, 24> ranked {};
+
+    for (int tonic = 0; tonic < 12; ++tonic)
+    {
+        double corrMaj = 0.0;
+        double corrMin = 0.0;
+        for (int degree = 0; degree < 12; ++degree)
+        {
+            const int pc = (tonic + degree) % 12;
+            corrMaj += blended[pc] * profiles.majorProfile[degree];
+            corrMin += blended[pc] * profiles.minorProfile[degree];
+        }
+
+        // Bass-root + initial phrase-start bass disambiguation (cleanly resolves relative Major vs Minor).
+        double bassBonus = 0.0;
+        if (bassNormInv > 0.0)
+        {
+            const double bassTonic = accumulatedBassChroma[tonic] * bassNormInv;
+            const double bassFifth = accumulatedBassChroma[(tonic + 7) % 12] * bassNormInv;
+            bassBonus += 0.34 * bassTonic + 0.04 * bassFifth;
+        }
+        if (anchorNormInv > 0.0)
+        {
+            const double anchorTonic = initialBassAnchor[tonic] * anchorNormInv;
+            bassBonus += 0.24 * anchorTonic;
+        }
+
+        corrMaj += bassBonus;
+        // Compensate gently for Major-triad 3rd-harmonic overtone bias in relative minor progressions.
+        corrMin += bassBonus + 0.05;
+
+        const int idxMaj = tonic;
+        const int idxMin = tonic + 12;
+
+        const double scoreAlpha = (framesSinceTrackReset < 45) ? 0.30 : 0.14;
+        smoothedKeyScores[idxMaj] = smoothedKeyScores[idxMaj] * (1.0 - scoreAlpha) + corrMaj * scoreAlpha;
+        smoothedKeyScores[idxMin] = smoothedKeyScores[idxMin] * (1.0 - scoreAlpha) + corrMin * scoreAlpha;
+
+        ranked[idxMaj] = { idxMaj, smoothedKeyScores[idxMaj] };
+        ranked[idxMin] = { idxMin, smoothedKeyScores[idxMin] };
+    }
+
+    std::sort(ranked.begin(), ranked.end(), [](const ScoreEntry& a, const ScoreEntry& b)
+    {
+        return a.score > b.score;
+    });
+
+    const auto& best = ranked[0];
+    const auto& second = ranked[1];
+
+    KeyResult res;
+    res.pitchClass = best.index % 12;
+    res.isMinor = (best.index >= 12);
+    res.runnerUpPitchClass = second.index % 12;
+    res.runnerUpIsMinor = (second.index >= 12);
+
+    const double margin = std::max(0.0, best.score - second.score);
+    const double baseQuality = std::clamp((best.score - 0.15) / 0.72, 0.0, 1.0);
+    const double marginQuality = std::clamp(margin / 0.22, 0.0, 1.0);
+    const double warmUp = std::clamp(static_cast<double>(framesSinceTrackReset) / 36.0, 0.15, 1.0);
+
+    res.confidence = static_cast<float>(std::clamp((0.60 * baseQuality + 0.40 * marginQuality) * warmUp * 100.0, 0.0, 99.0));
+    res.runnerUpConfidence = static_cast<float>(std::clamp(std::max(0.0, (second.score - 0.15) / 0.72) * warmUp * 95.0, 0.0, 95.0));
+    res.valid = (framesSinceTrackReset >= 8 && best.score > 0.18);
+
+    latestOutput.key = res;
+}
+
+void KeyDetector::detectChordAndActiveNotes()
+{
+    uint16_t mask = 0;
+    double maxShort = 0.0;
+    for (int i = 0; i < 12; ++i)
+        maxShort = std::max(maxShort, shortTermChroma[i]);
+
+    if (maxShort > 0.015)
+    {
+        for (int i = 0; i < 12; ++i)
+        {
+            if (shortTermChroma[i] >= maxShort * 0.42)
+                mask |= static_cast<uint16_t>(1u << i);
+        }
+    }
+    latestOutput.activeNotesMask = mask;
+
+    // Detect strongest current bass note.
+    int bestBassPc = -1;
+    double bestBassVal = 0.025;
+    for (int i = 0; i < 12; ++i)
+    {
+        if (shortTermBass[i] > bestBassVal)
+        {
+            bestBassVal = shortTermBass[i];
+            bestBassPc = i;
+        }
+    }
+    latestOutput.detectedBassPitchClass = bestBassPc;
+
+    if (maxShort < 0.02)
+    {
+        latestOutput.detectedChordName.clear();
+        return;
+    }
+
+    std::array<float, 12> normC {};
+    double energySq = 0.0;
+    for (int i = 0; i < 12; ++i)
+    {
+        normC[i] = static_cast<float>(shortTermChroma[i]);
+        energySq += normC[i] * normC[i];
+    }
+    const float invNorm = 1.0f / std::max(1e-5f, std::sqrt(static_cast<float>(energySq)));
+    for (int i = 0; i < 12; ++i)
+        normC[i] *= invNorm;
+
+    const bool useFlats = latestOutput.key.valid
+                              ? MusicalTheory::shouldUseFlatsForKey(latestOutput.key.pitchClass, latestOutput.key.isMinor, EnharmonicMode::Auto)
+                              : false;
+
+    float bestChordScore = 0.45f;
+    int bestRoot = -1;
+    const char* bestSuffix = "";
+
+    for (int root = 0; root < 12; ++root)
+    {
+        for (const auto& tmpl : kChordTemplates)
+        {
+            float sum = 0.0f;
+            std::array<bool, 12> inChord {};
+            for (int k = 0; k < tmpl.count; ++k)
+            {
+                const int pc = (root + tmpl.intervals[k]) % 12;
+                inChord[pc] = true;
+                sum += normC[pc];
+            }
+
+            float outsidePenalty = 0.0f;
+            for (int pc = 0; pc < 12; ++pc)
+            {
+                if (!inChord[pc])
+                    outsidePenalty += normC[pc] * 0.45f;
+            }
+
+            float score = (sum / std::sqrt(static_cast<float>(tmpl.count))) - outsidePenalty - tmpl.complexityPenalty;
+            if (bestBassPc == root)
+                score += 0.14f;
+
+            if (score > bestChordScore)
+            {
+                bestChordScore = score;
+                bestRoot = root;
+                bestSuffix = tmpl.suffix;
+            }
+        }
+    }
+
+    if (bestRoot >= 0)
+        latestOutput.detectedChordName = MusicalTheory::noteName(bestRoot, useFlats) + bestSuffix;
+    else
+        latestOutput.detectedChordName.clear();
+}
+
+KeyAnalysisOutput KeyDetector::getLatestOutput() const noexcept
+{
+    return latestOutput;
+}
+
+} // namespace glasskey

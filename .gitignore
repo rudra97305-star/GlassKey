@@ -1,0 +1,10 @@
+build/
+out/
+release/
+third_party/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+.vs/
+CMakeUserPresets.json
