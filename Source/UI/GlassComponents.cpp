@@ -265,7 +265,7 @@ void OrbitalRadarArtwork::paint(juce::Graphics& g)
             caption = "SCANNING  " + juce::String(detectElapsedSec, 1) + "s / " +
                       juce::String(juce::roundToInt(detectDurationSec)) + "s";
             if (keyValid)
-                caption << "\n~" << camelotText << (bpmValid ? ("  " + juce::String(displayBpm, 1) + " BPM") : "");
+                caption << "\n~" << camelotText << (bpmValid ? ("  " + juce::String(juce::roundToInt(displayBpm)) + " BPM") : "");
         }
         else if (analysisMode == AnalysisMode::WindowedConclusion && phase == DetectionPhase::WaitingForAudio)
         {
@@ -273,11 +273,11 @@ void OrbitalRadarArtwork::paint(juce::Graphics& g)
         }
         else if (phase == DetectionPhase::Concluded && (keyValid || bpmValid))
         {
-            caption = "CONCLUSION  " + camelotText + (bpmValid ? ("\n" + juce::String(displayBpm, 1) + " BPM") : "\nNO PULSE");
+            caption = "CONCLUSION  " + camelotText + (bpmValid ? ("\n" + juce::String(juce::roundToInt(displayBpm)) + " BPM") : "\nNO PULSE");
         }
         else if (keyValid)
         {
-            caption = "KEY WHEEL  " + camelotText + (bpmValid ? ("\n" + juce::String(displayBpm, 1) + " BPM") : "");
+            caption = "KEY WHEEL  " + camelotText + (bpmValid ? ("\n" + juce::String(juce::roundToInt(displayBpm)) + " BPM") : "");
         }
         else
         {
@@ -630,7 +630,7 @@ void HistoryListView::paintListBoxItem(int rowNumber, juce::Graphics& g, int wid
     g.drawText(item.keyName, rowBounds.removeFromLeft(112.0f).reduced(8, 0), juce::Justification::centredLeft, false);
 
     // BPM
-    const juce::String bpmText = (item.bpm > 1.0f) ? (juce::String(item.bpm, 1) + " BPM") : "-- BPM";
+    const juce::String bpmText = (item.bpm > 1.0f) ? (juce::String(juce::roundToInt(item.bpm)) + " BPM") : "-- BPM";
     g.setColour(GlassStyle::accentSage);
     g.setFont(GlassStyle::monoFont(11.5f, true));
     g.drawText(bpmText, rowBounds.removeFromLeft(84.0f).reduced(4, 0), juce::Justification::centredLeft, false);

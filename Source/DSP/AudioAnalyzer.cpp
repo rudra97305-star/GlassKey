@@ -206,7 +206,7 @@ void AudioAnalyzer::setBpmMultiplier(float mult)
     std::lock_guard<std::mutex> lock(stateMutex);
     snapshot.bpmMultiplier = clamped;
     if (snapshot.rawBpm > 0.0f)
-        snapshot.displayBpm = snapshot.rawBpm * clamped;
+        snapshot.displayBpm = static_cast<float>(juce::roundToInt(snapshot.rawBpm * clamped));
 }
 
 float AudioAnalyzer::getBpmMultiplier() const noexcept
@@ -734,7 +734,7 @@ void AudioAnalyzer::finalizeWindowedConclusion()
         {
             snapshot.bpmValid = true;
             snapshot.rawBpm = concludedBpm;
-            snapshot.displayBpm = concludedBpm * mult;
+            snapshot.displayBpm = static_cast<float>(juce::roundToInt(concludedBpm * mult));
             snapshot.bpmMultiplier = mult;
             snapshot.bpmConfidence = concludedBpmConf;
             snapshot.alternateBpm = concludedAltBpm;
@@ -823,7 +823,7 @@ void AudioAnalyzer::publishSnapshot(float rms, float peak, const KeyAnalysisOutp
         {
             snapshot.bpmValid = true;
             snapshot.rawBpm = tapBpm;
-            snapshot.displayBpm = tapBpm * mult;
+            snapshot.displayBpm = static_cast<float>(juce::roundToInt(tapBpm * mult));
             snapshot.bpmConfidence = 100.0f;
             snapshot.usingTapTempo = true;
         }
@@ -864,7 +864,7 @@ void AudioAnalyzer::publishSnapshot(float rms, float peak, const KeyAnalysisOutp
     {
         snapshot.bpmValid = true;
         snapshot.rawBpm = tapBpm;
-        snapshot.displayBpm = tapBpm * mult;
+        snapshot.displayBpm = static_cast<float>(juce::roundToInt(tapBpm * mult));
         snapshot.bpmConfidence = 100.0f;
         snapshot.usingTapTempo = true;
         hasValidHold = true;
@@ -873,7 +873,7 @@ void AudioAnalyzer::publishSnapshot(float rms, float peak, const KeyAnalysisOutp
     {
         snapshot.bpmValid = true;
         snapshot.rawBpm = bpmOut.rawBpm;
-        snapshot.displayBpm = bpmOut.rawBpm * mult;
+        snapshot.displayBpm = static_cast<float>(juce::roundToInt(bpmOut.rawBpm * mult));
         snapshot.bpmConfidence = bpmOut.confidence;
         snapshot.alternateBpm = bpmOut.alternateBpm;
         snapshot.usingTapTempo = false;

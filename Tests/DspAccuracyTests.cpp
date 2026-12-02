@@ -200,13 +200,14 @@ int main(int argc, char* argv[])
         {
             const auto audio = synthesizeSong(tc.sr, 12.0, tc.bpm, amProg, 440.0, tc.trap);
             const auto snap = runOffline(tc.sr, audio);
+            const bool isWhole = std::abs(snap.displayBpm - std::round(snap.displayBpm)) < 0.001f;
             const bool bpmExact = std::abs(snap.displayBpm - static_cast<float>(tc.bpm)) <= 0.8f;
             const bool bpmHalfDouble = std::abs(snap.displayBpm * 2.0f - static_cast<float>(tc.bpm)) <= 0.8f ||
                                        std::abs(snap.displayBpm * 0.5f - static_cast<float>(tc.bpm)) <= 0.8f;
-            const bool ok = snap.bpmValid && (tc.trap ? (bpmExact || bpmHalfDouble) : bpmExact);
+            const bool ok = snap.bpmValid && isWhole && (tc.trap ? (bpmExact || bpmHalfDouble) : bpmExact);
             check(ok,
                   "BPM @" + juce::String(tc.sr, 0) + "Hz target=" + juce::String(tc.bpm, 1),
-                  "detected=" + juce::String(snap.displayBpm, 2) + " conf=" + juce::String(snap.bpmConfidence, 1) + "%");
+                  "detected=" + juce::String(juce::roundToInt(snap.displayBpm)) + " BPM conf=" + juce::String(snap.bpmConfidence, 1) + "%");
         }
     }
 

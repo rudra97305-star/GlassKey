@@ -32,7 +32,7 @@ GlassKeyAudioProcessorEditor::GlassKeyAudioProcessorEditor(GlassKeyAudioProcesso
         if (currentSnap.bpmValid)
         {
             if (text.isNotEmpty()) text << " - ";
-            text << juce::String(currentSnap.displayBpm, 1) << " BPM";
+            text << juce::String(juce::roundToInt(currentSnap.displayBpm)) << " BPM";
         }
         copyToClipboard(text, "Copied: " + text);
     });
@@ -97,7 +97,7 @@ GlassKeyAudioProcessorEditor::GlassKeyAudioProcessorEditor(GlassKeyAudioProcesso
     {
         juce::String text = entry.keyName + " (" + entry.camelot + ")";
         if (entry.bpm > 1.0f)
-            text << " - " << juce::String(entry.bpm, 1) << " BPM";
+            text << " - " << juce::String(juce::roundToInt(entry.bpm)) << " BPM";
         copyToClipboard(text, "Copied: " + text);
     };
 
@@ -623,12 +623,12 @@ void GlassKeyAudioProcessorEditor::paintRightColumn(juce::Graphics& g)
     if (concluded || (currentSnap.keyValid && currentSnap.analysisMode == AnalysisMode::Continuous))
     {
         line1 = currentSnap.keyValid ? (currentSnap.keyName + ".") : "No clear key.";
-        line2 = currentSnap.bpmValid ? (juce::String(currentSnap.displayBpm, 1) + " BPM.") : "No steady pulse.";
+        line2 = currentSnap.bpmValid ? (juce::String(juce::roundToInt(currentSnap.displayBpm)) + " BPM.") : "No steady pulse.";
     }
     else if (scanning)
     {
         line1 = "Scanning " + juce::String(juce::roundToInt(currentSnap.detectProgress * 100.0f)) + "%.";
-        line2 = currentSnap.keyValid ? ("~" + currentSnap.keyShortName + " / " + juce::String(currentSnap.displayBpm, 0) + " BPM")
+        line2 = currentSnap.keyValid ? ("~" + currentSnap.keyShortName + " / " + juce::String(juce::roundToInt(currentSnap.displayBpm)) + " BPM")
                                      : (juce::String(currentSnap.detectElapsedSec, 1) + "s of " +
                                         juce::String(juce::roundToInt(currentSnap.detectDurationSec)) + "s");
     }
@@ -671,9 +671,9 @@ void GlassKeyAudioProcessorEditor::paintRightColumn(juce::Graphics& g)
 
     if (currentHostBpm > 10.0)
     {
-        const bool matched = currentSnap.bpmValid && std::abs(currentSnap.displayBpm - static_cast<float>(currentHostBpm)) < 0.7f;
+        const bool matched = currentSnap.bpmValid && std::abs(currentSnap.displayBpm - static_cast<float>(juce::roundToInt(currentHostBpm))) <= 0.5f;
         drawDetailRow("FL Tempo",
-                      juce::String(currentHostBpm, 1) + (matched ? " MATCH" : ""),
+                      juce::String(juce::roundToInt(currentHostBpm)) + (matched ? " MATCH" : ""),
                       matched ? GlassStyle::accentSage : GlassStyle::textSecondary);
     }
     else
@@ -848,8 +848,8 @@ void GlassKeyAudioProcessorEditor::paintStudioPage(juce::Graphics& g)
         g.setColour(currentSnap.bpmValid ? GlassStyle::textPrimary : GlassStyle::textSecondary);
         g.setFont(GlassStyle::serifFont(20.5f, true, false));
         const juce::String bpmReadout = currentSnap.bpmValid
-                                            ? (juce::String(currentSnap.displayBpm, 1) + " BPM")
-                                            : "--.- BPM";
+                                            ? (juce::String(juce::roundToInt(currentSnap.displayBpm)) + " BPM")
+                                            : "-- BPM";
         g.drawFittedText(bpmReadout, bpmTextArea.toNearestInt(), juce::Justification::centredLeft, 1);
 
         // Lower source picker bar
@@ -1057,7 +1057,7 @@ void GlassKeyAudioProcessorEditor::paintCompactLayout(juce::Graphics& g)
 
     g.setColour(GlassStyle::textPrimary);
     g.setFont(GlassStyle::serifFont(20.0f, true, false));
-    g.drawFittedText(currentSnap.bpmValid ? (juce::String(currentSnap.displayBpm, 1) + " BPM") : "--.- BPM",
+    g.drawFittedText(currentSnap.bpmValid ? (juce::String(juce::roundToInt(currentSnap.displayBpm)) + " BPM") : "-- BPM",
                      inner.toNearestInt(), juce::Justification::centredLeft, 1);
 }
 
