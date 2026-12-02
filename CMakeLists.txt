@@ -5,6 +5,7 @@ project(GlassKey VERSION 1.0.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/JUCE/CMakeLists.txt")
     add_subdirectory(third_party/JUCE)
@@ -53,7 +54,7 @@ juce_add_plugin(GlassKey
     VERSION 1.0.0
     COMPANY_NAME "Rudra Balpande"
     BUNDLE_ID "com.rudrabalpande.glasskey"
-    PLUGIN_MANUFACTURER_CODE Rudr
+    PLUGIN_MANUFACTURER_CODE Glky
     PLUGIN_CODE Gkey
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
