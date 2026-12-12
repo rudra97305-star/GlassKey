@@ -80,7 +80,30 @@ jobs:
         run: cmake --build build --config Release --target GlassKeyTests -j 4
 
       - name: Run DSP accuracy tests
-        run: ./build/GlassKeyTests_artefacts/Release/GlassKeyTests
+        shell: bash
+        run: |
+          set +e
+          # Locate the binary instead of assuming the artefact folder name: JUCE
+          # names it after the active config, so single-config (RelWithDebInfo for
+          # sanitizers) and multi-config (Release on MSVC) differ.
+          exe=$(find build -type f -name 'GlassKeyTests*' ! -name '*.o' ! -name '*.obj' ! -name '*.pdb' ! -name '*.ilk' ! -name '*.exp' ! -name '*.lib' | head -1)
+          if [ -z "$exe" ]; then
+            echo "::error::GlassKeyTests binary not found"
+            find build -name 'GlassKeyTests*' | head -20
+            exit 1
+          fi
+          echo "running $exe"
+          out=$("$exe" 2>&1); code=$?
+          printf '%s\n' "$out"
+          if [ $code -ne 0 ]; then
+            echo "::error title=GlassKeyTests failed::exit code $code"
+            # Surface the reason as check annotations; the raw log is not always
+            # reachable, annotations always are.
+            printf '%s\n' "$out" | grep -aE '\[FAIL\]|Total failures|ERROR: |SUMMARY: |runtime error|WARNING: ThreadSanitizer|LeakSanitizer|FATAL' | head -40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
+          exit $code
 
   # Memory and thread sanitizers. The analysis thread and the capture thread are
   # the two places where a data race would be silent in production (a dropped
@@ -148,7 +171,34 @@ jobs:
         run: cmake --build build --target GlassKeyTests -j 4
 
       - name: Run under sanitizer
-        run: ./build/GlassKeyTests_artefacts/GlassKeyTests
+        shell: bash
+        env:
+          # Stock sanitizer behaviour: leak reports and UB are fatal, and a TSan
+          # report aborts. Anything they find is annotated below.
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: |
+          set +e
+          # Locate the binary instead of assuming the artefact folder name: JUCE
+          # names it after the active config, so single-config (RelWithDebInfo for
+          # sanitizers) and multi-config (Release on MSVC) differ.
+          exe=$(find build -type f -name 'GlassKeyTests*' ! -name '*.o' ! -name '*.obj' ! -name '*.pdb' ! -name '*.ilk' ! -name '*.exp' ! -name '*.lib' | head -1)
+          if [ -z "$exe" ]; then
+            echo "::error::GlassKeyTests binary not found"
+            find build -name 'GlassKeyTests*' | head -20
+            exit 1
+          fi
+          echo "running $exe"
+          out=$("$exe" 2>&1); code=$?
+          printf '%s\n' "$out"
+          if [ $code -ne 0 ]; then
+            echo "::error title=GlassKeyTests failed::exit code $code"
+            # Surface the reason as check annotations; the raw log is not always
+            # reachable, annotations always are.
+            printf '%s\n' "$out" | grep -aE '\[FAIL\]|Total failures|ERROR: |SUMMARY: |runtime error|WARNING: ThreadSanitizer|LeakSanitizer|FATAL' | head -40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
+          exit $code
 
   # Full plugin build, including the VST3 artefact.
   windows-plugin:
@@ -195,7 +245,30 @@ jobs:
         run: cmake --build build --config Release --target GlassKey_VST3 GlassKey_Standalone GlassKeyTests
 
       - name: Run DSP accuracy tests
-        run: .\build\GlassKeyTests_artefacts\Release\GlassKeyTests.exe
+        shell: bash
+        run: |
+          set +e
+          # Locate the binary instead of assuming the artefact folder name: JUCE
+          # names it after the active config, so single-config (RelWithDebInfo for
+          # sanitizers) and multi-config (Release on MSVC) differ.
+          exe=$(find build -type f -name 'GlassKeyTests*' ! -name '*.o' ! -name '*.obj' ! -name '*.pdb' ! -name '*.ilk' ! -name '*.exp' ! -name '*.lib' | head -1)
+          if [ -z "$exe" ]; then
+            echo "::error::GlassKeyTests binary not found"
+            find build -name 'GlassKeyTests*' | head -20
+            exit 1
+          fi
+          echo "running $exe"
+          out=$("$exe" 2>&1); code=$?
+          printf '%s\n' "$out"
+          if [ $code -ne 0 ]; then
+            echo "::error title=GlassKeyTests failed::exit code $code"
+            # Surface the reason as check annotations; the raw log is not always
+            # reachable, annotations always are.
+            printf '%s\n' "$out" | grep -aE '\[FAIL\]|Total failures|ERROR: |SUMMARY: |runtime error|WARNING: ThreadSanitizer|LeakSanitizer|FATAL' | head -40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
+          exit $code
 
       - name: Upload VST3
         uses: actions/upload-artifact@v4
