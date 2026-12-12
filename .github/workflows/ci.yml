@@ -82,6 +82,74 @@ jobs:
       - name: Run DSP accuracy tests
         run: ./build/GlassKeyTests_artefacts/Release/GlassKeyTests
 
+  # Memory and thread sanitizers. The analysis thread and the capture thread are
+  # the two places where a data race would be silent in production (a dropped
+  # reset or a torn snapshot) but reproducible here.
+  sanitizers:
+    name: Sanitizers (${{ matrix.sanitizer }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sanitizer: address+undefined
+            flags: -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+          - sanitizer: thread
+            flags: -fsanitize=thread
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev
+
+      - name: Cache JUCE ${{ env.JUCE_VERSION }}
+        id: juce-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/JUCE
+          key: juce-${{ env.JUCE_VERSION }}-${{ runner.os }}
+
+      - name: Fetch JUCE ${{ env.JUCE_VERSION }}
+        if: steps.juce-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o juce.tar.gz \
+            "https://github.com/juce-framework/JUCE/archive/refs/tags/${JUCE_VERSION}.tar.gz"
+          echo "${JUCE_SHA256}  juce.tar.gz" | sha256sum -c -
+          mkdir -p third_party
+          tar -xzf juce.tar.gz -C third_party
+          mv "third_party/JUCE-${JUCE_VERSION}" third_party/JUCE
+          rm juce.tar.gz
+
+      # ThreadSanitizer needs a 28-bit mmap RND because the runner's default
+      # address space layout does not match the shadow mapping.
+      - name: Relax ASLR for TSan
+        if: matrix.sanitizer == 'thread'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      # JUCE is instrumented too: the ring buffer's ordering lives inside
+      # juce::AbstractFifo, and an uninstrumented juce_core makes TSan report
+      # false positives on every payload copy.
+      - name: Configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DGLASSKEY_BUILD_PLUGIN=OFF \
+            -DGLASSKEY_BUILD_PREVIEW=OFF \
+            -DGLASSKEY_BUILD_TESTS=ON \
+            -DCMAKE_CXX_FLAGS="${{ matrix.flags }}" \
+            -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.flags }}"
+
+      - name: Build tests
+        run: cmake --build build --target GlassKeyTests -j 4
+
+      - name: Run under sanitizer
+        run: ./build/GlassKeyTests_artefacts/GlassKeyTests
+
   # Full plugin build, including the VST3 artefact.
   windows-plugin:
     name: Plugin build (Windows x64)

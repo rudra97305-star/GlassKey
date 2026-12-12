@@ -722,8 +722,11 @@ int main(int argc, char* argv[])
             juce::Thread::sleep(1);
         }
 
+        // Budget is 40 s of wall clock because this path is also run under
+        // ThreadSanitizer, which slows the analysis thread by an order of
+        // magnitude. A healthy build breaks out of the loop in about a second.
         glasskey::AnalysisSnapshot snap;
-        for (int i = 0; i < 400; ++i)
+        for (int i = 0; i < 1600; ++i)
         {
             snap = analyzer.getSnapshot();
             if (snap.phase == glasskey::DetectionPhase::Concluded)

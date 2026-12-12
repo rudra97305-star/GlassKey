@@ -64,6 +64,24 @@ The current contract:
   `beginDetectionReset()`.
 * When the thread is not running (offline tests), the same helpers run inline.
 
+### Verifying the thread model
+
+CI runs the suite twice under sanitizers (`sanitizers` job): AddressSanitizer with
+UndefinedBehaviourSanitizer, and ThreadSanitizer. Two things are worth knowing before you debug a
+report:
+
+* **JUCE must be instrumented too.** The ring buffer's ordering lives inside `juce::AbstractFifo`
+  (`validStart`/`validEnd`, seq_cst). If `juce_core` is compiled without `-fsanitize=thread`, TSan
+  cannot see those atomics and reports a "data race" on every payload `memcpy` at the wrap boundary
+  — with zero data corruption. Passing the sanitizer through `CMAKE_CXX_FLAGS` (as the CI job does)
+  makes it clean.
+* **The threaded fixture needs a long budget.** TSan slows the analysis thread by roughly an order
+  of magnitude, so the `Threaded analyzer` check waits up to 40 s for `Concluded`; a healthy build
+  leaves the loop in about a second.
+
+If a sanitizer build reports a race *inside* GlassKey's own state, it is real: the fix is always to
+move the write to the owning thread and signal with an atomic, never to widen a lock.
+
 If you add state that the analysis thread reads, put it behind the same flag or keep it constant
 for the life of a detection window.
 

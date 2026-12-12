@@ -56,6 +56,10 @@
   suite, packages the VST3 + Standalone and publishes the GitHub release with the matching
   CHANGELOG section as its notes. `.github/dependabot.yml` keeps the workflow actions current.
 - CI caches JUCE 8.0.6 (immutable tarball, SHA-256 verified) and cancels superseded runs.
+- CI runs the accuracy suite under AddressSanitizer + UndefinedBehaviourSanitizer and under
+  ThreadSanitizer, with JUCE instrumented too (an uninstrumented `juce_core` makes TSan report false
+  data races on every ring-buffer copy). The threaded fixture now waits up to 40 s so sanitizer
+  builds do not trip on their own slowdown.
 - `docs/images/README.md` documents what each screenshot shows and how to regenerate it.
 - README gains a documentation index and release instructions.
 - CI: headless DSP test job plus a Windows plugin build, with a version-consistency check.
