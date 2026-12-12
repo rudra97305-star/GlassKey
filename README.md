@@ -28,7 +28,7 @@ GlassKey lets you play any track, sample, or reference on **Chrome, Edge, Firefo
 ## Installation (Windows 10/11 64-bit)
 
 ### Option 1: One-Click Installer (Recommended)
-1. Download and extract **`GlassKey-v1.1.0-Windows-x64.zip`** from Releases.
+1. Download and extract **`GlassKey-v1.0.2-Windows-x64.zip`** from Releases.
 2. Double-click **`Install_GlassKey.bat`** (approve the Windows prompt if `C:\Program Files\Common Files\VST3` requires Administrator access).
 3. Open **FL Studio** → **Options** → **Manage plugins** → **Find installed plugins**.
 4. Load **GlassKey** (`Fx | Analyzer`) on your **Master** or any Mixer insert.

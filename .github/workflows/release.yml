@@ -1,7 +1,7 @@
 name: Release
 
 # Tag a commit with the version that is already in VERSION, e.g.
-#   git tag v1.1.0 && git push origin v1.1.0
+#   git tag v1.0.2 && git push origin v1.0.2
 # and this workflow builds, tests, packages and publishes the Windows binaries.
 on:
   push:

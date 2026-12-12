@@ -4,7 +4,7 @@
 
 _Nothing yet._
 
-## 1.1.0
+## 1.0.2
 
 ### Fixed
 - **A host block larger than the prepared size silently disabled analysis.** In FL Studio Mixer
