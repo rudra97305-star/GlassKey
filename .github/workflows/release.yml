@@ -1,7 +1,7 @@
 name: Release
 
 # Tag a commit with the version that is already in VERSION, e.g.
-#   git tag v1.0.0 && git push origin v1.0.0
+#   git tag v1.1.0 && git push origin v1.1.0
 # and this workflow builds, tests, packages and publishes the Windows binaries.
 on:
   push:
@@ -79,6 +79,8 @@ jobs:
           Copy-Item "build/GlassKey_artefacts/Release/Standalone/GlassKey.exe" "$dist/"
           Copy-Item "installer/*" "$dist/installer/" -Recurse -Force -ErrorAction SilentlyContinue
           Copy-Item "LICENSE", "NOTICE", "README.md", "CHANGELOG.md" "$dist/"
+          # The installer reads this to print its version banner.
+          Copy-Item "VERSION" "$dist/"
           Compress-Archive -Path "$dist/*" -DestinationPath "dist/GlassKey-v$v-Windows-x64.zip" -Force
           Get-ChildItem dist | Format-Table Name, Length
 

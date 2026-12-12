@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+_Nothing yet._
+
+## 1.1.0
+
 ### Fixed
 - **A host block larger than the prepared size silently disabled analysis.** In FL Studio Mixer
   Input mode the mix-down required the whole block to fit the scratch buffer, so a host that sends a

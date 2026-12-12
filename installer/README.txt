@@ -1,4 +1,4 @@
-GlassKey v1.0.0 - Browser Key, Camelot & BPM Analyzer for FL Studio
+GlassKey - Browser Key, Camelot & BPM Analyzer for FL Studio
 Copyright (C) 2026 Rudra Balpande
 Licensed under GNU AGPLv3 / GPLv3 (see LICENSE and NOTICE)
 

@@ -4,8 +4,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Version comes from the repo's VERSION file when present, so the banner can't drift.
-$version = "1.0.0"
+# Version comes from the VERSION file next to (or above) this script, which the
+# release archive always ships. No hardcoded number: a missing file shows as
+# "unknown" in the banner rather than a stale version that looks correct.
+$version = "unknown"
 $versionFile = Join-Path (Join-Path $SourceDir "..") "VERSION"
 if (Test-Path $versionFile) {
     $version = (Get-Content $versionFile -Raw).Trim()

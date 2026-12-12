@@ -79,6 +79,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "Copy-Item 'build\GlassKey_artefacts\Release\Standalone\GlassKey.exe' \"$dist/\";" ^
   "Copy-Item 'installer' \"$dist/installer\" -Recurse -Force;" ^
   "Copy-Item 'LICENSE','NOTICE','README.md','CHANGELOG.md' \"$dist/\";" ^
+  "Copy-Item 'VERSION' \"$dist/\";" ^
   "Compress-Archive -Path \"$dist/*\" -DestinationPath \"dist\GlassKey-v$v-Windows-x64.zip\" -Force"
 if errorlevel 1 goto :failed
 
