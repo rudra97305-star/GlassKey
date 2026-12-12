@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Fixed
+- **A looping chord progression was reported as a new track every few seconds.** Continuous mode
+  compared the current chord's chroma against the accumulated chroma and, when the cosine similarity
+  dropped below 0.42, treated it as a track switch: both detectors were decayed by ~75 %, the
+  generation id was bumped, `activeSeconds` reset and a history row was written. Any 4-chord loop
+  does that, because the accumulated chroma contains the whole loop. The rule is now "the classified
+  key changed and stayed changed for 4 s with ≥ 55 % confidence", which leaves a loop untouched
+  (92 BPM fixture: 55.2 % → 99.0 % confidence, no history spam) and still fires on a real key change.
 - **Quiet sources were never analysed.** Two absolute thresholds made detection level-dependent: the
   activity gate demanded 0.0012 RMS (−58 dBFS), and `BpmDetector::computeTempogram()` bailed out when
   the onset envelope's RMS fell below 0.015. A browser tab, game or master at −40 dBFS therefore
@@ -48,8 +55,9 @@
   from the shipped version. `VERSION` must be `MAJOR.MINOR.PATCH` or configuration fails.
 
 ### Added
-- Tests: 10-chord naming fixture (triads, sevenths, sus, power, dim), and a level-invariance fixture
-  that runs the 128 BPM bed at 0 / −20 / −40 / −55 / −70 dBFS.
+- Tests: 10-chord naming fixture (triads, sevenths, sus, power, dim), a level-invariance fixture that
+  runs the 128 BPM bed at 0 / −20 / −40 / −55 / −70 dBFS, and a track-change fixture asserting that
+  a looping progression is stable while a real key change still fires.
 - `Build_Release.bat` — one command for configure → build → test → zip, refusing to package if the
   accuracy suite fails.
 - `.github/workflows/release.yml` — a `v*` tag verifies against `VERSION`, rebuilds, re-runs the

@@ -112,6 +112,21 @@ Classification (`classifyKey()`) correlates the normalised, mean-removed chroma 
 EDMA (0.60) + Temperley (0.25) + Krumhansl–Kessler (0.15) profiles for all 24 keys, adds the bass
 bonuses, and smooths the 24 scores with an EMA before ranking.
 
+### Track-change detection
+
+Continuous mode reports a new track when the **classified key** changes and stays changed for
+`kTrackChangeHoldSeconds` (4 s) with at least `kTrackChangeMinConfidence` (55 %) behind it. On a
+report the analyzer decays both detectors (`decayForTrackChange()`), bumps the generation id and
+writes a history row.
+
+The previous rule compared the current chord's chroma with the accumulated chroma and fired when
+their cosine similarity fell below 0.42. That is not a track-change test: a 4-chord loop is
+accumulated as one blended chroma that no single chord matches, so every loop of a progression was
+reported as a new track — decaying confidence to ~55 %, resetting `activeSeconds` and pushing
+spurious history rows. On a looping 128 BPM bed at 92 BPM this repeated every 5.2 s; the same
+fixture now holds 99 % confidence with zero history rows, and a genuine key change is still
+detected (the `Track-change detection` check covers both directions).
+
 ### Tuning constants (`Source/DSP/KeyDetector.cpp`)
 
 | Constant | Value | Meaning |

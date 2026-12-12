@@ -170,6 +170,9 @@ void KeyDetector::reset()
     totalTonalWeight = 0.0;
     framesSinceTrackReset = 0;
     pendingTrackChange = false;
+    heldKeyPc = -1;
+    heldKeyIsMinor = false;
+    framesWithDifferentKey = 0;
     latestOutput = KeyAnalysisOutput {};
 }
 
@@ -185,6 +188,7 @@ void KeyDetector::decayForTrackChange()
         s *= 0.25;
     totalTonalWeight *= 0.15;
     framesSinceTrackReset = 0;
+    framesWithDifferentKey = 0;
 }
 
 void KeyDetector::processFrame(const float* timeDomainSamples, int numSamples)
@@ -365,20 +369,6 @@ void KeyDetector::analyzeSpectrum()
         return;
     }
 
-    // Check cosine distance between current 1s energy and accumulated key chroma to catch sudden track switches.
-    double dotProd = 0.0;
-    double normA = 0.0;
-    double normB = 0.0;
-    for (int i = 0; i < 12; ++i)
-    {
-        const double st = shortTermChroma[i] + shortTermBass[i] * 0.6;
-        const double lt = accumulatedMidChroma[i] + accumulatedBassChroma[i] * 0.6;
-        dotProd += st * lt;
-        normA += st * st;
-        normB += lt * lt;
-    }
-    const double sim = (normA > 1e-8 && normB > 1e-8) ? (dotProd / (std::sqrt(normA) * std::sqrt(normB))) : 1.0;
-
     // Short-term chroma: EMA with a ~0.21 s time constant at the 23.4 Hz hop rate
     // (decay 0.80 per frame, ~0.13 s half-life), i.e. it tracks the current chord.
     constexpr double kShortDecay = 0.80;
@@ -411,9 +401,6 @@ void KeyDetector::analyzeSpectrum()
     totalTonalWeight = totalTonalWeight * longDecay + frameWeight * (1.0 - longDecay);
     ++framesSinceTrackReset;
 
-    if (framesSinceTrackReset > 80 && sim < 0.42 && tonalGate > 0.45)
-        pendingTrackChange = true;
-
     // Expose normalized chroma vectors to UI.
     double maxMid = 1e-9;
     double maxBass = 1e-9;
@@ -434,11 +421,43 @@ void KeyDetector::analyzeSpectrum()
     latestOutput.tuningHz = currentTuningHz;
     latestOutput.centsOffset = currentCentsOffset;
     latestOutput.tonalStrength = static_cast<float>(tonalGate);
-    latestOutput.trackChangeDetected = pendingTrackChange;
-    pendingTrackChange = false;
-
     classifyKey();
     detectChordAndActiveNotes();
+
+    // Track change: the *key* has to change and stay changed. Comparing the
+    // current chord against the accumulated chroma (the old rule) fired on every
+    // loop of a repeating progression, because the accumulated chroma holds all
+    // the chords in the loop and the current chord never matches it well.
+    if (latestOutput.key.valid && latestOutput.key.confidence >= kTrackChangeMinConfidence)
+    {
+        const bool sameAsHeld = (heldKeyPc < 0) ||
+                                (latestOutput.key.pitchClass == heldKeyPc &&
+                                 latestOutput.key.isMinor == heldKeyIsMinor);
+
+        if (sameAsHeld)
+        {
+            framesWithDifferentKey = 0;
+            heldKeyPc = latestOutput.key.pitchClass;
+            heldKeyIsMinor = latestOutput.key.isMinor;
+        }
+        else
+        {
+            ++framesWithDifferentKey;
+
+            const int framesToHold = std::max(8, static_cast<int>(kTrackChangeHoldSeconds * sampleRateHz /
+                                                                  static_cast<double>(kHopSize)));
+            if (framesWithDifferentKey >= framesToHold)
+            {
+                pendingTrackChange = true;
+                framesWithDifferentKey = 0;
+                heldKeyPc = latestOutput.key.pitchClass;
+                heldKeyIsMinor = latestOutput.key.isMinor;
+            }
+        }
+    }
+
+    latestOutput.trackChangeDetected = pendingTrackChange;
+    pendingTrackChange = false;
 }
 
 void KeyDetector::classifyKey()

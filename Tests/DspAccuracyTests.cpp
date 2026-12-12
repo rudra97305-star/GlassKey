@@ -554,6 +554,61 @@ int main(int argc, char* argv[])
                          : juce::String(wrong) + " wrong: " + detail);
     }
 
+    // 2e. Track-change detection. Continuous mode used to report a track change
+    //     -- decaying both detectors by ~75 %, bumping the generation id and
+    //     pushing a history row -- on every loop of a repeating chord
+    //     progression, because it compared the current chord with the accumulated
+    //     chroma. A loop must be stable; a genuinely different key must not be.
+    {
+        const std::vector<std::pair<std::vector<int>, int>> amProg = {
+            { { 57, 60, 64 }, 45 }, { { 53, 57, 60 }, 41 }, { { 60, 64, 67 }, 48 }, { { 57, 60, 64 }, 45 }
+        };
+        const std::vector<std::pair<std::vector<int>, int>> fSharpProg = {
+            { { 54, 57, 61 }, 42 }, { { 59, 62, 66 }, 47 }, { { 61, 64, 68 }, 49 }, { { 54, 57, 61 }, 42 }
+        };
+
+        glasskey::MonoAudioRingBuffer rbA;
+        glasskey::AudioAnalyzer loopAnalyzer(rbA);
+        loopAnalyzer.prepareOffline(48000.0);
+        loopAnalyzer.setAnalysisMode(glasskey::AnalysisMode::Continuous);
+
+        const uint32_t loopBaselineGen = loopAnalyzer.getSnapshot().trackGenerationId;
+        const auto loop = synthesizeSong(48000.0, 20.0, 128.0, amProg, 440.0, false);
+        for (size_t off = 0; off < loop.size(); off += 512)
+            loopAnalyzer.processOfflineBlock(loop.data() + off, static_cast<int>(std::min<size_t>(512, loop.size() - off)));
+
+        const auto loopSnap = loopAnalyzer.getSnapshot();
+        const bool loopIsStable = loopSnap.trackGenerationId == loopBaselineGen &&
+                                  loopAnalyzer.getHistory().empty() &&
+                                  loopSnap.bpmConfidence >= 90.0f &&
+                                  loopSnap.displayBpm > 0.0f;
+
+        // Same audio path, but the key really does change (Am loop -> F#m loop).
+        glasskey::MonoAudioRingBuffer rbB;
+        glasskey::AudioAnalyzer switchAnalyzer(rbB);
+        switchAnalyzer.prepareOffline(48000.0);
+        switchAnalyzer.setAnalysisMode(glasskey::AnalysisMode::Continuous);
+
+        const uint32_t switchBaselineGen = switchAnalyzer.getSnapshot().trackGenerationId;
+        const auto firstHalf = synthesizeSong(48000.0, 9.0, 128.0, amProg, 440.0, false);
+        const auto secondHalf = synthesizeSong(48000.0, 9.0, 122.0, fSharpProg, 440.0, false);
+        for (const auto* song : { &firstHalf, &secondHalf })
+            for (size_t off = 0; off < song->size(); off += 512)
+                switchAnalyzer.processOfflineBlock(song->data() + off, static_cast<int>(std::min<size_t>(512, song->size() - off)));
+
+        const auto switchSnap = switchAnalyzer.getSnapshot();
+        const bool switchIsDetected = switchSnap.trackGenerationId > switchBaselineGen &&
+                                      switchSnap.keyValid && switchSnap.pitchClass == 6 && switchSnap.isMinor;
+
+        check(loopIsStable && switchIsDetected,
+              "Track-change detection (loop is stable, real switch fires)",
+              "loop: gen=" + juce::String(static_cast<int>(loopSnap.trackGenerationId)) +
+              " history=" + juce::String(static_cast<int>(loopAnalyzer.getHistory().size())) +
+              " bpmConf=" + juce::String(loopSnap.bpmConfidence, 1) + "%"
+              ", switch: gen=" + juce::String(static_cast<int>(switchSnap.trackGenerationId)) +
+              " key=" + switchSnap.keyName);
+    }
+
     // 3. Silence hold, track change, and history logging
     {
         const std::vector<std::pair<std::vector<int>, int>> amProg = {
