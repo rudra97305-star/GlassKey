@@ -68,7 +68,7 @@ cmake --build build --config Release --target GlassKey_VST3 GlassKey_Standalone 
 ```
 
 Or just run **`Build_Release.bat`**, which does exactly what the release workflow does — configure,
-build, run the accuracy suite, and package `dist\GlassKey-<version>-windows-x64.zip` — and refuses to
+build, run the accuracy suite, and package `dist\GlassKey-v<version>-Windows-x64.zip` — and refuses to
 package anything if a test fails.
 
 ### Build options

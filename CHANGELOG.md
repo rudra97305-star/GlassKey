@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Fixed
+- **A host block larger than the prepared size silently disabled analysis.** In FL Studio Mixer
+  Input mode the mix-down required the whole block to fit the scratch buffer, so a host that sends a
+  bigger block than `prepareToPlay()` announced had every sample dropped. The mix-down now runs in
+  scratch-sized chunks, so any block size is analysed without allocating on the audio thread.
 - **A looping chord progression was reported as a new track every few seconds.** Continuous mode
   compared the current chord's chroma against the accumulated chroma and, when the cosine similarity
   dropped below 0.42, treated it as a track switch: both detectors were decayed by ~75 %, the
@@ -59,7 +63,8 @@
   runs the 128 BPM bed at 0 / −20 / −40 / −55 / −70 dBFS, and a track-change fixture asserting that
   a looping progression is stable while a real key change still fires.
 - `Build_Release.bat` — one command for configure → build → test → zip, refusing to package if the
-  accuracy suite fails.
+  accuracy suite fails. Its artefact name (`GlassKey-v<version>-Windows-x64.zip`) matches the one
+  the release workflow publishes and the README tells users to download.
 - `.github/workflows/release.yml` — a `v*` tag verifies against `VERSION`, rebuilds, re-runs the
   suite, packages the VST3 + Standalone and publishes the GitHub release with the matching
   CHANGELOG section as its notes. `.github/dependabot.yml` keeps the workflow actions current.

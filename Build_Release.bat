@@ -9,7 +9,7 @@ rem  local release is never a different shape from a tagged one:
 rem
 rem    build\GlassKey_artefacts\Release\VST3\GlassKey.vst3
 rem    build\GlassKey_artefacts\Release\Standalone\GlassKey.exe
-rem    dist\GlassKey-<version>-windows-x64.zip
+rem    dist\GlassKey-v<version>-Windows-x64.zip
 rem
 rem  Usage:  Build_Release.bat [--clean]
 rem ---------------------------------------------------------------------------
@@ -69,22 +69,22 @@ if errorlevel 1 (
     goto :failed
 )
 
-echo [5/5] Packaging dist\GlassKey-!VERSION!-windows-x64.zip ...
+echo [5/5] Packaging dist\GlassKey-v!VERSION!-Windows-x64.zip ...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ErrorActionPreference='Stop';" ^
-  "$v='!VERSION!'; $dist=\"dist\GlassKey-$v-windows-x64\";" ^
+  "$v='!VERSION!'; $dist=\"dist\GlassKey-v$v-Windows-x64\";" ^
   "if (Test-Path $dist) { Remove-Item -Recurse -Force $dist };" ^
   "New-Item -ItemType Directory -Force -Path $dist | Out-Null;" ^
   "Copy-Item -Recurse 'build\GlassKey_artefacts\Release\VST3\GlassKey.vst3' \"$dist/\";" ^
   "Copy-Item 'build\GlassKey_artefacts\Release\Standalone\GlassKey.exe' \"$dist/\";" ^
   "Copy-Item 'installer' \"$dist/installer\" -Recurse -Force;" ^
   "Copy-Item 'LICENSE','NOTICE','README.md','CHANGELOG.md' \"$dist/\";" ^
-  "Compress-Archive -Path \"$dist/*\" -DestinationPath \"dist\GlassKey-$v-windows-x64.zip\" -Force"
+  "Compress-Archive -Path \"$dist/*\" -DestinationPath \"dist\GlassKey-v$v-Windows-x64.zip\" -Force"
 if errorlevel 1 goto :failed
 
 echo.
 echo Done.
-echo   zip      : dist\GlassKey-!VERSION!-windows-x64.zip
+echo   zip      : dist\GlassKey-v!VERSION!-Windows-x64.zip
 echo   VST3     : build\GlassKey_artefacts\Release\VST3\GlassKey.vst3
 echo   Standalone: build\GlassKey_artefacts\Release\Standalone\GlassKey.exe
 echo.
