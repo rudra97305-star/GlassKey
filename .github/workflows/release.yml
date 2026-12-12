@@ -67,7 +67,27 @@ jobs:
 
       # Never publish a build that fails the accuracy gate.
       - name: Run DSP accuracy tests
-        run: .\build\GlassKeyTests_artefacts\Release\GlassKeyTests.exe
+        shell: bash
+        run: |
+          set +e
+          # Locate the binary rather than assuming the artefact folder name; JUCE
+          # names it after the active config, which differs between generators.
+          exe=$(find build -type f -name 'GlassKeyTests*' ! -name '*.o' ! -name '*.obj' ! -name '*.pdb' ! -name '*.ilk' ! -name '*.exp' ! -name '*.lib' | head -1)
+          if [ -z "$exe" ]; then
+            echo "::error::GlassKeyTests binary not found"
+            find build -name 'GlassKeyTests*' | head -20
+            exit 1
+          fi
+          echo "running $exe"
+          out=$("$exe" 2>&1); code=$?
+          printf '%s\n' "$out"
+          if [ $code -ne 0 ]; then
+            echo "::error title=GlassKeyTests failed::exit code $code"
+            printf '%s\n' "$out" | grep -aE '\[FAIL\]|Total failures|ERROR: |SUMMARY: ' | head -40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
+          exit $code
 
       - name: Assemble release folder
         shell: pwsh
