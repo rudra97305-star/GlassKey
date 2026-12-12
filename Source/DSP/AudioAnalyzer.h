@@ -160,6 +160,17 @@ private:
     void publishSnapshot(float rms, float peak, const KeyAnalysisOutput& keyOut, const BpmAnalysisOutput& bpmOut);
     void maybePushHistoryEntry(const AnalysisSnapshot& snap);
 
+    // ---- Reset plumbing ----------------------------------------------------
+    // KeyDetector/BpmDetector own std::deque/std::array state that the analysis
+    // thread indexes concurrently. All of it is therefore only ever touched on
+    // the analysis thread (or, for the offline test path, on a thread where the
+    // analyzer thread is not running). The message thread just raises a flag.
+    void resetDspState();                                        // analysis thread only
+    void resetToIdleState();                                     // analysis thread only
+    void publishResetSnapshot(DetectionPhase phase, bool preserveLock); // analysis thread only
+    void beginDetectionReset();                                  // analysis thread only
+    void drainRingBuffer();                                      // analysis thread only
+
     MonoAudioRingBuffer& ringBuffer;
     KeyDetector keyDetector;
     BpmDetector bpmDetector;

@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # The DSP is platform independent and the accuracy suite is a plain console
+  # app, so it runs headless on Linux. This job is the regression gate: it
+  # builds and runs GlassKeyTests on every push.
+  dsp-tests:
+    name: DSP tests (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev
+
+      # The Windows resource file and the installer still carry the version by
+      # hand; fail loudly here instead of shipping a mismatched build.
+      - name: Verify version consistency
+        run: |
+          v="$(tr -d '[:space:]' < VERSION)"
+          grep -qF "\"FileVersion\",      \"$v" Source/Resources/GlassKeyVersion.rc
+          grep -qF "\"ProductVersion\",   \"$v" Source/Resources/GlassKeyVersion.rc
+          echo "version $v consistent"
+
+      - name: Configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGLASSKEY_BUILD_PLUGIN=OFF \
+            -DGLASSKEY_BUILD_PREVIEW=OFF \
+            -DGLASSKEY_BUILD_TESTS=ON
+
+      - name: Build tests
+        run: cmake --build build --config Release --target GlassKeyTests -j 4
+
+      - name: Run DSP accuracy tests
+        run: ./build/GlassKeyTests_artefacts/Release/GlassKeyTests
+
+  # Full plugin build, including the VST3 artefact.
+  windows-plugin:
+    name: Plugin build (Windows x64)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DGLASSKEY_BUILD_PREVIEW=OFF
+
+      - name: Build plugin and tests
+        run: cmake --build build --config Release --target GlassKey_VST3 GlassKey_Standalone GlassKeyTests
+
+      - name: Run DSP accuracy tests
+        run: .\build\GlassKeyTests_artefacts\Release\GlassKeyTests.exe
+
+      - name: Upload VST3
+        uses: actions/upload-artifact@v4
+        with:
+          name: GlassKey-vst3-windows-x64
+          path: build/GlassKey_artefacts/Release/VST3/GlassKey.vst3/**
+          if-no-files-found: error

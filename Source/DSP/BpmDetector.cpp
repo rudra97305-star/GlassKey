@@ -219,24 +219,27 @@ void BpmDetector::computeTempogram()
         for (int h = 0; h < 4; ++h)
         {
             const double lag = periodFrames * static_cast<double>(kHarmonics[h]);
-            const int lagInt = static_cast<int>(std::round(lag));
-            if (lagInt >= n - 24)
+
+            // Interpolate on the floor index so the fractional part is always in [0, 1).
+            // (Previously a negative fractional part silently skipped interpolation,
+            // making ~half of all candidate lags slightly mis-aligned.)
+            const int lagFloor = static_cast<int>(std::floor(lag));
+            if (lagFloor < 0 || lagFloor + 1 >= n - 24)
                 continue;
 
-            const int count = n - lagInt;
+            const double lagFrac = lag - static_cast<double>(lagFloor);
+            const float frac = static_cast<float>(lagFrac);
+            const int count = n - lagFloor - 1;
             double num = 0.0;
             double eA = 0.0;
             double eB = 0.0;
-            const double lagFrac = lag - static_cast<double>(lagInt);
 
             for (int i = 0; i < count; ++i)
             {
                 const float a = odf[i];
-                const float b0 = odf[i + lagInt];
-                const float b1 = (i + lagInt + 1 < n) ? odf[i + lagInt + 1] : b0;
-                const float b = (lagFrac >= 0.0)
-                                    ? (b0 * (1.0f - static_cast<float>(lagFrac)) + b1 * static_cast<float>(lagFrac))
-                                    : b0;
+                const float b0 = odf[i + lagFloor];
+                const float b1 = odf[i + lagFloor + 1];
+                const float b = b0 * (1.0f - frac) + b1 * frac;
                 num += static_cast<double>(a) * static_cast<double>(b);
                 eA += static_cast<double>(a) * static_cast<double>(a);
                 eB += static_cast<double>(b) * static_cast<double>(b);

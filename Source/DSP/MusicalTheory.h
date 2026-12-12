@@ -35,7 +35,7 @@ namespace MusicalTheory
         return useFlats ? kFlats[pc] : kSharps[pc];
     }
 
-    inline bool shouldUseFlatsForKey(int pitchClass, bool isMinor, EnharmonicMode mode)
+    inline bool shouldUseFlatsForKey(int pitchClass, bool isMinor, EnharmonicMode mode = EnharmonicMode::Auto)
     {
         if (mode == EnharmonicMode::PreferSharps) return false;
         if (mode == EnharmonicMode::PreferFlats)  return true;

@@ -4,6 +4,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Version comes from the repo's VERSION file when present, so the banner can't drift.
+$version = "1.0.0"
+$versionFile = Join-Path (Join-Path $SourceDir "..") "VERSION"
+if (Test-Path $versionFile) {
+    $version = (Get-Content $versionFile -Raw).Trim()
+} elseif (Test-Path (Join-Path $SourceDir "VERSION")) {
+    $version = (Get-Content (Join-Path $SourceDir "VERSION") -Raw).Trim()
+}
+
 $vstSource = Join-Path $SourceDir "GlassKey.vst3"
 if (-not (Test-Path $vstSource)) {
     $repoVst = Join-Path $SourceDir "..\build\GlassKey_artefacts\Release\VST3\GlassKey.vst3"
@@ -51,7 +60,7 @@ if (-not (Test-DirectoryWritable $vstTargetDir)) {
 
 Write-Host ""
 Write-Host "=================================================" -ForegroundColor Green
-Write-Host "  GlassKey v1.0.0 Installer - by Rudra Balpande" -ForegroundColor Green
+Write-Host "  GlassKey v$version Installer - by Rudra Balpande" -ForegroundColor Green
 Write-Host "=================================================" -ForegroundColor Green
 Write-Host ""
 

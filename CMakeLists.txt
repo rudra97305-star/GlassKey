@@ -1,11 +1,23 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(GlassKey VERSION 1.0.0 LANGUAGES C CXX)
+# Single source of truth for the version. Source/Resources/GlassKeyVersion.rc and
+# the installer both read/verify against this file (CI checks for drift).
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" GLASSKEY_VERSION LIMIT_COUNT 1)
+string(STRIP "${GLASSKEY_VERSION}" GLASSKEY_VERSION)
+
+project(GlassKey VERSION ${GLASSKEY_VERSION} LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# Build options. Defaults keep the historical behaviour (everything is built);
+# CI and DSP-only contributors can turn off the targets they don't have the
+# Windows toolchain for.
+option(GLASSKEY_BUILD_PLUGIN  "Build the VST3 and Standalone plugin targets" ON)
+option(GLASSKEY_BUILD_TESTS   "Build the DSP accuracy test console app"      ON)
+option(GLASSKEY_BUILD_PREVIEW "Build the UI screenshot/preview tool"         ON)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/JUCE/CMakeLists.txt")
     add_subdirectory(third_party/JUCE)
@@ -14,6 +26,9 @@ else()
     FetchContent_Declare(
         JUCE
         URL https://github.com/juce-framework/JUCE/archive/refs/tags/8.0.6.tar.gz
+        # Pinned so a fresh clone cannot silently build a different JUCE than the
+        # one this project was tuned against (or whatever the network serves).
+        URL_HASH SHA256=95752f8e8b37d802b4c10182bc757de7d88f0c8899e879afa8798589be306a11
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     FetchContent_MakeAvailable(JUCE)
@@ -50,8 +65,9 @@ set(GLASSKEY_PLUGIN_SOURCES
     Source/PluginEditor.cpp
 )
 
+if(GLASSKEY_BUILD_PLUGIN)
 juce_add_plugin(GlassKey
-    VERSION 1.0.0
+    VERSION ${GLASSKEY_VERSION}
     COMPANY_NAME "Rudra Balpande"
     BUNDLE_ID "com.rudrabalpande.glasskey"
     PLUGIN_MANUFACTURER_CODE Glky
@@ -82,6 +98,7 @@ target_include_directories(GlassKey
 
 target_compile_definitions(GlassKey
     PUBLIC
+        GLASSKEY_VERSION_STRING="${GLASSKEY_VERSION}"
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
@@ -100,6 +117,9 @@ target_link_libraries(GlassKey
         juce::juce_recommended_warning_flags
 )
 
+endif() # GLASSKEY_BUILD_PLUGIN
+
+if(GLASSKEY_BUILD_TESTS)
 juce_add_console_app(GlassKeyTests
     PRODUCT_NAME "GlassKeyTests"
 )
@@ -135,6 +155,9 @@ target_link_libraries(GlassKeyTests
         juce::juce_recommended_warning_flags
 )
 
+endif() # GLASSKEY_BUILD_TESTS
+
+if(GLASSKEY_BUILD_PREVIEW)
 juce_add_console_app(GlassKeyPreview
     PRODUCT_NAME "GlassKeyPreview"
 )
@@ -155,6 +178,7 @@ target_include_directories(GlassKeyPreview
 
 target_compile_definitions(GlassKeyPreview
     PUBLIC
+        GLASSKEY_VERSION_STRING="${GLASSKEY_VERSION}"
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
@@ -171,3 +195,5 @@ target_link_libraries(GlassKeyPreview
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags
 )
+
+endif() # GLASSKEY_BUILD_PREVIEW

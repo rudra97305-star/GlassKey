@@ -13,7 +13,7 @@ GlassKey lets you play any track, sample, or reference on **Chrome, Edge, Firefo
 
 ## Features
 
-- **Automatic Browser Isolation (Windows 11 Process Loopback)**  
+- **Automatic Browser Isolation (Windows 11 Process Loopback)** — requires Windows 11, or Windows 10 build 20348+; on older builds GlassKey says it has fallen back to system loopback (which includes your DAW audio)  
   Uses `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` and WASAPI active session detection to listen strictly to your browser process tree, excluding FL Studio's own instruments and drums. Includes one-click switching to **Specific App**, **System Loopback (All Desktop Audio)**, or **FL Studio Mixer Input** (0-latency pass-through).
 - **Detect → Analyze (10–15s) → Locked Conclusion**  
   Click **Detect (12s)** while playing audio in your browser. GlassKey waits cleanly during silence, samples `10s / 12s / 15s` of active audio, and locks a weighted consensus **Conclusion** that won't jump around as chords change. (Optional **Continuous Live** mode is available in **Settings**.)
@@ -37,6 +37,19 @@ GlassKey lets you play any track, sample, or reference on **Chrome, Edge, Firefo
 - Copy `GlassKey.vst3` into `C:\Program Files\Common Files\VST3\GlassKey.vst3`.
 - Optionally run `GlassKey.exe` directly as a Standalone desktop app.
 
+### Which audio source is actually active?
+The chip in the top-right of the Studio view names the live source:
+
+| Chip text | Meaning |
+| --- | --- |
+| `Google Chrome (Isolated)` | Browser process tree only — the DAW is excluded |
+| `Auto Browser` | Waiting for a browser to play something |
+| `System Audio (Fallback)` / `includes DAW` | Process isolation was unavailable; **all** desktop audio (including FL Studio) is being analysed |
+| `FL Studio Mixer` | The plugin's own channel input is being analysed |
+
+The Settings tab shows the underlying reason (including the failing HRESULT) under
+**Capture Source Mode**.
+
 ---
 
 ## Building from Source
@@ -53,6 +66,65 @@ cmake -S . -B build -A x64
 cmake --build build --config Release --target GlassKey_VST3 GlassKey_Standalone GlassKeyTests
 .\build\GlassKeyTests_artefacts\Release\GlassKeyTests.exe
 ```
+
+### Build options
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `GLASSKEY_BUILD_PLUGIN` | `ON` | VST3 + Standalone targets |
+| `GLASSKEY_BUILD_TESTS` | `ON` | `GlassKeyTests` DSP accuracy suite |
+| `GLASSKEY_BUILD_PREVIEW` | `ON` | `GlassKeyPreview` UI screenshot tool |
+
+The DSP test suite is platform independent and runs headless, which is how CI verifies every push:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+      -DGLASSKEY_BUILD_PLUGIN=OFF -DGLASSKEY_BUILD_PREVIEW=OFF
+cmake --build build --target GlassKeyTests
+./build/GlassKeyTests_artefacts/Release/GlassKeyTests
+```
+
+JUCE is downloaded at configure time and pinned by SHA-256. The version number lives in
+[`VERSION`](VERSION); see [`docs/DSP.md`](docs/DSP.md) for the architecture, thread model and every
+tuning constant, and [`CONTRIBUTING.md`](CONTRIBUTING.md) before sending a PR.
+
+---
+
+## Troubleshooting
+
+**"Waiting for Browser" never changes.** Nothing with an audio session is playing, or the browser
+is muted at the Windows mixer. Start playback, then click Detect. If you are on Windows 10 before
+build 20348, process isolation is unavailable — see the chip table above.
+
+**The key is wrong by a relative major/minor (e.g. reports A Major for an F# minor track).** The
+detector leans on bass and phrase-start anchoring for that disambiguation, so material with a
+walking or rootless bass, or a track that starts on a non-tonic chord, is genuinely ambiguous.
+Play a section that resolves to the tonic and re-run Detect; the runner-up is always shown in the
+right-hand column.
+
+**BPM is exactly half/double.** Use the `/2` and `x2` buttons — the raw estimate is shown before
+the multiplier so you can tell which one you are looking at.
+
+**Nothing appears in FL Studio's plugin list.** Confirm `GlassKey.vst3` exists in
+`C:\Program Files\Common Files\VST3`, then re-run *Options → Manage plugins → Find installed
+plugins*. FL Studio ignores plugins installed while it is running.
+
+**Detection runs slowly / results drift.** The tempogram is the expensive part (see the
+performance note in [`docs/DSP.md`](docs/DSP.md)). If the Settings page reports dropped samples,
+the analysis thread is not keeping up; close other heavy plugins or use a shorter detection
+window.
+
+---
+
+## Known limitations
+
+- Browser isolation requires Windows 11 / Windows 10 build 20348+; older systems fall back to
+  system loopback and will include DAW audio.
+- Tempo detection is tuned for **58–188 BPM**; outside that range use `/2` or `x2`.
+- The analyzer expects harmonic, tonal material. Solo drums, noise, speech and heavily distorted
+  material produce low-confidence results by design (they are not silently "rounded" to a guess).
+- Detection analyses a fixed 10/12/15 s window; there is no file-based analysis mode yet.
+- Windows-only builds are produced; the DSP and tests build on macOS/Linux, the UI has not been
+  validated there.
 
 ---
 

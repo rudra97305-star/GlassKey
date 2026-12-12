@@ -28,6 +28,7 @@ struct CaptureStatus
     bool hasLiveSignal = false;
     uint32_t activePid = 0;
     double sampleRateHz = 48000.0;
+    uint64_t droppedSamples = 0;   // >0 means the DSP thread could not keep up
     juce::String activeSourceName;
     juce::String detailMessage;
 };

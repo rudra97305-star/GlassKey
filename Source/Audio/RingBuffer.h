@@ -25,6 +25,7 @@ public:
     void reset()
     {
         fifo.reset();
+        droppedSamples.store(0, std::memory_order_relaxed);
         generation.fetch_add(1, std::memory_order_release);
     }
 
@@ -60,7 +61,12 @@ public:
         const int available = fifo.getFreeSpace();
         const int toWrite = std::min(numSamples, available);
         if (toWrite <= 0)
+        {
+            droppedSamples.fetch_add(static_cast<uint64_t>(numSamples), std::memory_order_relaxed);
             return 0;
+        }
+        if (toWrite < numSamples)
+            droppedSamples.fetch_add(static_cast<uint64_t>(numSamples - toWrite), std::memory_order_relaxed);
 
         fifo.prepareToWrite(toWrite, start1, size1, start2, size2);
         if (size1 > 0)
@@ -96,11 +102,22 @@ public:
         return fifo.getNumReady();
     }
 
+    /**
+     * Number of samples the producer had to throw away because the consumer was
+     * too far behind. Non-zero means the analysis is no longer looking at a
+     * continuous stream of audio, so any conclusion drawn from it is suspect.
+     */
+    uint64_t getDroppedSamples() const noexcept
+    {
+        return droppedSamples.load(std::memory_order_relaxed);
+    }
+
 private:
     juce::AbstractFifo fifo;
     std::vector<float> buffer;
     std::atomic<double> sampleRateHz { 48000.0 };
     std::atomic<uint32_t> generation { 1 };
+    std::atomic<uint64_t> droppedSamples { 0 };
 };
 
 } // namespace glasskey
