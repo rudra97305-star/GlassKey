@@ -38,8 +38,10 @@ The test binary exits non-zero on failure, which is what CI (`dsp-tests`) runs.
 ## Versioning
 
 `VERSION` is the single source of truth. `CMakeLists.txt`, the About panel and the installer read
-it; CI fails if `Source/Resources/GlassKeyVersion.rc` drifts. Update `CHANGELOG.md` under
-`## Unreleased`.
+it; the Windows `VERSIONINFO` resource is generated from `Source/Resources/GlassKeyVersion.rc.in` at
+configure time, and CI fails if the template or `VERSION` (which must be `MAJOR.MINOR.PATCH`) drifts.
+A release is a `VERSION` bump, a `## x.y.z` entry in `CHANGELOG.md`, and a matching `v*` tag — see
+the README. Everything else goes under `## Unreleased`.
 
 ## Platform code
 

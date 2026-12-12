@@ -3,6 +3,16 @@
 ## Unreleased
 
 ### Fixed
+- **Quiet sources were never analysed.** Two absolute thresholds made detection level-dependent: the
+  activity gate demanded 0.0012 RMS (−58 dBFS), and `BpmDetector::computeTempogram()` bailed out when
+  the onset envelope's RMS fell below 0.015. A browser tab, game or master at −40 dBFS therefore
+  either produced a wrong BPM (131 instead of 128) or nothing at all. The gate is now relative to a
+  2.5 s peak-follower with a −100 dBFS absolute floor, and the tempogram only rejects degenerate
+  energy. Detection is level-invariant from 0 to −70 dBFS (new fixture).
+- **BPM analysis was 7.6 % of real time**, enough to starve the analysis thread on a loaded machine.
+  The integer-lag autocorrelation is memoised per window, lag energy comes from prefix sums, the
+  beat-phase histogram accumulates incrementally instead of calling `std::fmod` per sample, and
+  octave siblings no longer count as rivals. Same results, **1.3 % of real time**.
 - **Crash risk: analysis state was reset from the message thread.** `resetAnalysis()` cleared
   `KeyDetector`/`BpmDetector` (both `std::deque`-backed) while the analysis thread was reading
   them, so hitting **Reset** mid-analysis, or switching analysis mode, could invalidate a deque
@@ -33,8 +43,21 @@
 - Audio enumeration backs off from 2 Hz to 0.5 Hz while a session is live; history and source
   label refresh at 2 Hz instead of 30 Hz.
 - Version is read from `VERSION` (single source of truth); JUCE download is hash-pinned.
+- The Windows `VERSIONINFO` resource is now generated from `VERSION` by CMake
+  (`Source/Resources/GlassKeyVersion.rc.in`), so `FILEVERSION`/`PRODUCTVERSION` can no longer drift
+  from the shipped version. `VERSION` must be `MAJOR.MINOR.PATCH` or configuration fails.
 
 ### Added
+- Tests: 10-chord naming fixture (triads, sevenths, sus, power, dim), and a level-invariance fixture
+  that runs the 128 BPM bed at 0 / −20 / −40 / −55 / −70 dBFS.
+- `Build_Release.bat` — one command for configure → build → test → zip, refusing to package if the
+  accuracy suite fails.
+- `.github/workflows/release.yml` — a `v*` tag verifies against `VERSION`, rebuilds, re-runs the
+  suite, packages the VST3 + Standalone and publishes the GitHub release with the matching
+  CHANGELOG section as its notes. `.github/dependabot.yml` keeps the workflow actions current.
+- CI caches JUCE 8.0.6 (immutable tarball, SHA-256 verified) and cancels superseded runs.
+- `docs/images/README.md` documents what each screenshot shows and how to regenerate it.
+- README gains a documentation index and release instructions.
 - CI: headless DSP test job plus a Windows plugin build, with a version-consistency check.
 - Build options `GLASSKEY_BUILD_PLUGIN`, `GLASSKEY_BUILD_TESTS`, `GLASSKEY_BUILD_PREVIEW`.
 - Tests for the Camelot wheel, enharmonic spelling, scale masks, the ring buffer, negative

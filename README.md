@@ -67,6 +67,10 @@ cmake --build build --config Release --target GlassKey_VST3 GlassKey_Standalone 
 .\build\GlassKeyTests_artefacts\Release\GlassKeyTests.exe
 ```
 
+Or just run **`Build_Release.bat`**, which does exactly what the release workflow does — configure,
+build, run the accuracy suite, and package `dist\GlassKey-<version>-windows-x64.zip` — and refuses to
+package anything if a test fails.
+
 ### Build options
 | Option | Default | Purpose |
 | --- | --- | --- |
@@ -83,9 +87,27 @@ cmake --build build --target GlassKeyTests
 ./build/GlassKeyTests_artefacts/Release/GlassKeyTests
 ```
 
-JUCE is downloaded at configure time and pinned by SHA-256. The version number lives in
-[`VERSION`](VERSION); see [`docs/DSP.md`](docs/DSP.md) for the architecture, thread model and every
-tuning constant, and [`CONTRIBUTING.md`](CONTRIBUTING.md) before sending a PR.
+JUCE is downloaded at configure time and pinned by SHA-256 (a checked-out `third_party/JUCE` is used
+instead when present, which is how CI caches it). The version number lives in [`VERSION`](VERSION)
+and is the single source of truth: the Windows `VERSIONINFO` resource is generated from it at
+configure time, and `VERSION` must be `MAJOR.MINOR.PATCH` or configuration fails.
+
+### Release
+1. Bump [`VERSION`](VERSION) and add a `## x.y.z` section to [`CHANGELOG.md`](CHANGELOG.md).
+2. Run `Build_Release.bat` locally (optional, but it is the same pipeline).
+3. `git tag v1.0.1 && git push origin v1.0.1` — `.github/workflows/release.yml` verifies the tag
+   matches `VERSION`, rebuilds, re-runs the accuracy suite, packages the VST3 + Standalone and
+   publishes the GitHub release with that CHANGELOG section as its notes.
+
+### Documentation
+| Document | Contents |
+| --- | --- |
+| [`docs/DSP.md`](docs/DSP.md) | Architecture, thread model, thread-safety contract, and every tuning constant with its measured cost |
+| [`docs/images/README.md`](docs/images/README.md) | What each screenshot shows and how to regenerate it with `GlassKeyPreview` |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Build, test and PR expectations, including the bring-your-own-fixture rule |
+| [`CHANGELOG.md`](CHANGELOG.md) | Every user-visible fix and change, newest first |
+| [`SECURITY.md`](SECURITY.md) | How to report a vulnerability privately |
+| [`installer/README.txt`](installer/README.txt) | What the installer does to your machine |
 
 ---
 
@@ -108,10 +130,15 @@ the multiplier so you can tell which one you are looking at.
 `C:\Program Files\Common Files\VST3`, then re-run *Options → Manage plugins → Find installed
 plugins*. FL Studio ignores plugins installed while it is running.
 
-**Detection runs slowly / results drift.** The tempogram is the expensive part (see the
-performance note in [`docs/DSP.md`](docs/DSP.md)). If the Settings page reports dropped samples,
-the analysis thread is not keeping up; close other heavy plugins or use a shorter detection
-window.
+**Detection runs slowly / results drift.** The analysis path costs roughly 1.5 % of real time on a
+reference machine (see the performance note in [`docs/DSP.md`](docs/DSP.md)). If the Settings page
+reports dropped samples, the analysis thread is not keeping up; close other heavy plugins or use a
+shorter detection window.
+
+**Nothing is detected while the tab is quiet.** GlassKey analyses quiet material on purpose — the
+activity gate is relative to the recent level, with a −100 dBFS absolute floor, and the suite covers
+0 to −70 dBFS. If a muted tab shows nothing, it is muted before the capture point (Windows mixer,
+browser tab mute), not just turned down.
 
 ---
 

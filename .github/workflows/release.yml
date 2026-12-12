@@ -1,0 +1,105 @@
+name: Release
+
+# Tag a commit with the version that is already in VERSION, e.g.
+#   git tag v1.0.0 && git push origin v1.0.0
+# and this workflow builds, tests, packages and publishes the Windows binaries.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release (must already exist and match VERSION)'
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  JUCE_VERSION: 8.0.6
+  JUCE_SHA256: 95752f8e8b37d802b4c10182bc757de7d88f0c8899e879afa8798589be306a11
+
+jobs:
+  release-windows:
+    name: Package Windows x64 release
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and verify version
+        id: ver
+        shell: bash
+        run: |
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          v="$(tr -d '[:space:]' < VERSION)"
+          if [ "v$v" != "$tag" ]; then
+            echo "Tag $tag does not match VERSION ($v). Bump VERSION and tag again." >&2
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Cache JUCE ${{ env.JUCE_VERSION }}
+        id: juce-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/JUCE
+          key: juce-${{ env.JUCE_VERSION }}-${{ runner.os }}
+
+      - name: Fetch JUCE ${{ env.JUCE_VERSION }}
+        if: steps.juce-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          curl -fsSL -o juce.tar.gz \
+            "https://github.com/juce-framework/JUCE/archive/refs/tags/${JUCE_VERSION}.tar.gz"
+          echo "${JUCE_SHA256}  juce.tar.gz" | sha256sum -c -
+          mkdir -p third_party
+          tar -xzf juce.tar.gz -C third_party
+          mv "third_party/JUCE-${JUCE_VERSION}" third_party/JUCE
+          rm juce.tar.gz
+
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DGLASSKEY_BUILD_PREVIEW=OFF
+
+      - name: Build plugin and tests
+        run: cmake --build build --config Release --target GlassKey_VST3 GlassKey_Standalone GlassKeyTests
+
+      # Never publish a build that fails the accuracy gate.
+      - name: Run DSP accuracy tests
+        run: .\build\GlassKeyTests_artefacts\Release\GlassKeyTests.exe
+
+      - name: Assemble release folder
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $dist = "dist/GlassKey-$v-windows-x64"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item -Recurse "build/GlassKey_artefacts/Release/VST3/GlassKey.vst3" "$dist/"
+          Copy-Item "build/GlassKey_artefacts/Release/Standalone/GlassKey.exe" "$dist/"
+          Copy-Item "installer/*" "$dist/installer/" -Recurse -Force -ErrorAction SilentlyContinue
+          Copy-Item "LICENSE", "NOTICE", "README.md", "CHANGELOG.md" "$dist/"
+          Compress-Archive -Path "$dist/*" -DestinationPath "dist/GlassKey-$v-windows-x64.zip" -Force
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ steps.ver.outputs.tag }}"
+          v="${{ steps.ver.outputs.version }}"
+          notes_file="$(mktemp)"
+          # Use the CHANGELOG section for this version when there is one, so the
+          # release notes and the repo never disagree.
+          awk -v ver="$v" '
+            /^## / { if (capture) exit; if (index($0, ver) > 0) { capture = 1; next } }
+            capture { print }
+          ' CHANGELOG.md > "$notes_file" || true
+          if [ ! -s "$notes_file" ]; then
+            echo "See CHANGELOG.md for details." > "$notes_file"
+          fi
+          gh release create "$tag" "dist/GlassKey-$v-windows-x64.zip" \
+            --title "GlassKey $v" \
+            --notes-file "$notes_file"
+

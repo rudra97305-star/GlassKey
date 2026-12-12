@@ -145,6 +145,33 @@ std::vector<float> synthesizeSong(double sampleRate,
     return audio;
 }
 
+// One sustained chord with a bass root, used by the chord-naming fixture.
+std::vector<float> synthesizeChord(double sampleRate, double durationSec,
+                                   const std::vector<int>& notes, int bassNote, double a4Hz = 440.0)
+{
+    std::vector<float> audio(static_cast<size_t>(durationSec * sampleRate), 0.0f);
+    const auto toHz = [a4Hz](int midi) { return a4Hz * std::pow(2.0, (midi - 69) / 12.0); };
+
+    for (size_t i = 0; i < audio.size(); ++i)
+    {
+        const double t = static_cast<double>(i) / sampleRate;
+        double v = 0.0;
+        for (const int m : notes)
+        {
+            const double f = toHz(m);
+            v += 0.65 * std::sin(2.0 * juce::MathConstants<double>::pi * f * t) +
+                 0.22 * std::sin(4.0 * juce::MathConstants<double>::pi * f * t);
+        }
+        v /= static_cast<double>(notes.size());
+        const double bf = toHz(bassNote);
+        v += 0.45 * (0.7 * std::sin(2.0 * juce::MathConstants<double>::pi * bf * t) +
+                     0.3 * std::sin(4.0 * juce::MathConstants<double>::pi * bf * t));
+        const double env = std::min(1.0, std::min(t / 0.02, (durationSec - t) / 0.05));
+        audio[i] += static_cast<float>(v * env * 0.35);
+    }
+    return audio;
+}
+
 glasskey::AnalysisSnapshot runOffline(double sampleRate, const std::vector<float>& audio)
 {
     glasskey::MonoAudioRingBuffer rb;
@@ -488,6 +515,43 @@ int main(int argc, char* argv[])
         }
 
         check(allOk, "Quiet sources keep full analysis quality (vs " + loudSnap.keyName + ")", detail);
+    }
+
+    // 2d. Chord naming. The chord readout is one of the three things the UI puts
+    //     front and centre, and it was only covered by a single Am7 check, so a
+    //     regression in template ordering or the root bonus could rename every
+    //     chord without any test noticing.
+    {
+        struct ChordCase { const char* expected; std::vector<int> notes; int bass; };
+        const ChordCase chordCases[] = {
+            { "F#m",   { 54, 57, 61 }, 42 },
+            { "Bm",    { 59, 62, 66 }, 47 },
+            { "C#m",   { 61, 64, 68 }, 49 },
+            { "Am7",   { 57, 60, 64, 67 }, 45 },
+            { "C",     { 60, 64, 67 }, 36 },
+            { "G",     { 55, 59, 62 }, 43 },
+            { "Dmaj7", { 50, 54, 57, 61 }, 38 },
+            { "Esus4", { 52, 57, 59 }, 40 },
+            { "G5",    { 55, 62 }, 43 },
+            { "Bdim",  { 59, 62, 65 }, 47 }
+        };
+
+        int wrong = 0;
+        juce::String detail;
+        for (const auto& cc : chordCases)
+        {
+            const auto audio = synthesizeChord(48000.0, 3.0, cc.notes, cc.bass);
+            const auto snap = runOffline(48000.0, audio);
+            if (snap.chordName != juce::String(cc.expected))
+            {
+                ++wrong;
+                detail << cc.expected << "->" << (snap.chordName.isEmpty() ? "none" : snap.chordName) << "  ";
+            }
+        }
+
+        check(wrong == 0, "Chord naming (triads, sevenths, sus, power, dim)",
+              wrong == 0 ? juce::String(static_cast<int>(std::size(chordCases))) + "/10 named correctly"
+                         : juce::String(wrong) + " wrong: " + detail);
     }
 
     // 3. Silence hold, track change, and history logging

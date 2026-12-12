@@ -1,11 +1,25 @@
 cmake_minimum_required(VERSION 3.22)
 
-# Single source of truth for the version. Source/Resources/GlassKeyVersion.rc and
-# the installer both read/verify against this file (CI checks for drift).
+# Single source of truth for the version. The Windows version resource is
+# generated from Source/Resources/GlassKeyVersion.rc.in at configure time (see
+# below) and the installer reads VERSION too, so bumping VERSION is the only
+# edit a release needs.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" GLASSKEY_VERSION LIMIT_COUNT 1)
 string(STRIP "${GLASSKEY_VERSION}" GLASSKEY_VERSION)
+if(NOT GLASSKEY_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "VERSION must be MAJOR.MINOR.PATCH (got '${GLASSKEY_VERSION}')")
+endif()
 
 project(GlassKey VERSION ${GLASSKEY_VERSION} LANGUAGES C CXX)
+
+# Windows VERSIONINFO resource, generated so FILEVERSION/PRODUCTVERSION and the
+# FileVersion/ProductVersion strings can never drift from VERSION. The file is
+# written unconditionally (it is cheap and keeps the Windows build path simple).
+string(REPLACE "." "," GLASSKEY_VERSION_COMMA "${GLASSKEY_VERSION}")
+set(GLASSKEY_RC_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/Source/Resources/GlassKeyVersion.rc.in")
+set(GLASSKEY_RC_FILE "${CMAKE_CURRENT_BINARY_DIR}/generated/GlassKeyVersion.rc")
+configure_file("${GLASSKEY_RC_TEMPLATE}" "${GLASSKEY_RC_FILE}" @ONLY)
+message(STATUS "GlassKey version ${GLASSKEY_VERSION} (resource: ${GLASSKEY_RC_FILE})")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -103,7 +117,7 @@ target_compile_definitions(GlassKey
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
     PRIVATE
-        $<$<PLATFORM_ID:Windows>:NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A00000B JUCE_USER_DEFINED_RC_FILE="Resources/GlassKeyVersion.rc">
+        $<$<PLATFORM_ID:Windows>:NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A00000B JUCE_USER_DEFINED_RC_FILE="${GLASSKEY_RC_FILE}">
 )
 
 target_link_libraries(GlassKey
