@@ -58,6 +58,15 @@ private:
     };
     std::deque<EstimateSample> recentEstimates;
 
+    // Scratch reused by every tempogram estimate. Sized once in prepare() so the
+    // analysis thread never allocates while it is holding audio.
+    std::vector<float> weightedOdf;
+    std::vector<float> weightedLowMidOdf;
+    std::vector<double> prefixEnergy;   // prefixEnergy[i] = sum(j<i) odf[j]^2
+    std::vector<double> acfCache;       // acfCache[lag] = sum(i<n-lag) odf[i]*odf[i+lag]
+    std::vector<double> candidateScores;
+    std::vector<double> candidatePhase;
+
     int framesSinceEstimate = 0;
     int totalFramesProcessed = 0;
     double beatPhaseAccum = 0.0;

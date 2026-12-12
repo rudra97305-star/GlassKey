@@ -33,6 +33,17 @@ void BpmDetector::prepare(double sampleRate)
         sampleRateHz = sampleRate;
         odfRateHz = sampleRateHz / static_cast<double>(kHopSize);
     }
+
+    // Allocate the tempogram scratch once, up front, so computeTempogram() never
+    // allocates on the analysis thread.
+    const size_t capacity = static_cast<size_t>(kMaxOdfHistory) + 8;
+    weightedOdf.assign(capacity, 0.0f);
+    weightedLowMidOdf.assign(capacity, 0.0f);
+    prefixEnergy.assign(capacity + 1, 0.0);
+    acfCache.assign(capacity + 1, -1.0);
+    candidateScores.assign(static_cast<size_t>((kMaxBpm - kMinBpm) / kBpmStep) + 1, 0.0);
+    candidatePhase.assign(static_cast<size_t>((kMaxBpm - kMinBpm) / kBpmStep) + 1, 0.0);
+
     reset();
 }
 
@@ -173,37 +184,53 @@ void BpmDetector::computeTempogram()
     if (n < 128)
         return;
 
-    // Copy to contiguous vector and verify sufficient rhythmic activity.
-    std::vector<float> odf(n);
-    std::vector<float> lmOdf(n);
-    double energySum = 0.0;
+    // ------------------------------------------------------------------
+    // 1. Weighted ODF + prefix energy sums.
+    // The weighting emphasises recent audio; the prefix sums turn the
+    // per-lag energy normalisation below into O(1) lookups.
+    // ------------------------------------------------------------------
+    prefixEnergy[0] = 0.0;
     for (int i = 0; i < n; ++i)
     {
         const float w = 0.45f + 0.55f * (static_cast<float>(i) / static_cast<float>(n));
-        odf[i] = odfBuffer[i] * w;
-        lmOdf[i] = lowMidOdfBuffer[i] * w;
-        energySum += static_cast<double>(odf[i]) * static_cast<double>(odf[i]);
+        const float a = odfBuffer[i] * w;
+        weightedOdf[i] = a;
+        weightedLowMidOdf[i] = lowMidOdfBuffer[i] * w;
+        prefixEnergy[i + 1] = prefixEnergy[i] + static_cast<double>(a) * static_cast<double>(a);
     }
 
-    const double rmsOdf = std::sqrt(energySum / static_cast<double>(n));
-    if (rmsOdf < 0.015)
+    const double energyTotal = prefixEnergy[n];
+    if (std::sqrt(energyTotal / static_cast<double>(n)) < 0.015)
         return;
 
-    auto sampleFrac = [&](const std::vector<float>& vec, double idx) -> float
+    // ------------------------------------------------------------------
+    // 2. Autocorrelation, memoised per integer lag.
+    // Candidates at 0.25 BPM resolution share integer lags heavily, so caching
+    // turns ~2000 O(n) inner loops per estimate into a few hundred.
+    // ------------------------------------------------------------------
+    std::fill(acfCache.begin(), acfCache.begin() + n + 1, -1.0);
+
+    auto acfAt = [this, n](int lag) -> double
     {
-        if (idx < 0.0 || idx >= static_cast<double>(n - 1))
-            return 0.0f;
-        const int i0 = static_cast<int>(idx);
-        const float frac = static_cast<float>(idx - static_cast<double>(i0));
-        return vec[i0] * (1.0f - frac) + vec[i0 + 1] * frac;
+        double& cached = acfCache[static_cast<size_t>(lag)];
+        if (cached < 0.0)
+        {
+            const int count = n - lag;
+            const float* p = weightedOdf.data();
+            double sum = 0.0;
+            for (int i = 0; i < count; ++i)
+                sum += static_cast<double>(p[i]) * static_cast<double>(p[i + lag]);
+            cached = sum;
+        }
+        return cached;
     };
 
     const int numCandidates = static_cast<int>((kMaxBpm - kMinBpm) / kBpmStep) + 1;
-    std::vector<double> scores(numCandidates, 0.0);
-    std::vector<double> bestPhaseFrac(numCandidates, 0.0);
-
     constexpr int kPhaseBins = 32;
     std::array<double, kPhaseBins> phaseHist {};
+
+    static constexpr int kHarmonics[4] = { 1, 2, 3, 4 };
+    static constexpr double kHarmWeights[4] = { 1.00, 0.52, 0.26, 0.14 };
 
     for (int c = 0; c < numCandidates; ++c)
     {
@@ -211,41 +238,24 @@ void BpmDetector::computeTempogram()
         const double periodFrames = (60.0 * odfRateHz) / static_cast<double>(bpm);
 
         // 1. Multi-harmonic lag autocorrelation (1T, 2T, 3T, 4T).
-        static constexpr int kHarmonics[4] = { 1, 2, 3, 4 };
-        static constexpr double kHarmWeights[4] = { 1.00, 0.52, 0.26, 0.14 };
         double acfSum = 0.0;
         double acfWeightSum = 0.0;
 
         for (int h = 0; h < 4; ++h)
         {
             const double lag = periodFrames * static_cast<double>(kHarmonics[h]);
-
-            // Interpolate on the floor index so the fractional part is always in [0, 1).
-            // (Previously a negative fractional part silently skipped interpolation,
-            // making ~half of all candidate lags slightly mis-aligned.)
             const int lagFloor = static_cast<int>(std::floor(lag));
-            if (lagFloor < 0 || lagFloor + 1 >= n - 24)
+            if (lagFloor < 1 || lagFloor + 1 >= n - 24)
                 continue;
 
-            const double lagFrac = lag - static_cast<double>(lagFloor);
-            const float frac = static_cast<float>(lagFrac);
-            const int count = n - lagFloor - 1;
-            double num = 0.0;
-            double eA = 0.0;
-            double eB = 0.0;
+            const double frac = lag - static_cast<double>(lagFloor);
+            const double num = acfAt(lagFloor) * (1.0 - frac) + acfAt(lagFloor + 1) * frac;
 
-            for (int i = 0; i < count; ++i)
-            {
-                const float a = odf[i];
-                const float b0 = odf[i + lagFloor];
-                const float b1 = odf[i + lagFloor + 1];
-                const float b = b0 * (1.0f - frac) + b1 * frac;
-                num += static_cast<double>(a) * static_cast<double>(b);
-                eA += static_cast<double>(a) * static_cast<double>(a);
-                eB += static_cast<double>(b) * static_cast<double>(b);
-            }
-
+            // Energy over the same overlap, from the prefix sums.
+            const double eA = prefixEnergy[static_cast<size_t>(n - lagFloor)];
+            const double eB = energyTotal - prefixEnergy[static_cast<size_t>(lagFloor)];
             const double denom = std::sqrt(eA * eB) + 1e-9;
+
             acfSum += kHarmWeights[h] * (num / denom);
             acfWeightSum += kHarmWeights[h];
         }
@@ -253,12 +263,23 @@ void BpmDetector::computeTempogram()
         const double acfScore = (acfWeightSum > 0.0) ? (acfSum / acfWeightSum) : 0.0;
 
         // 2. Beat-phase grid sharpness & sub-beat balance.
+        // Accumulated incrementally: a per-sample fmod() cost more than the rest
+        // of this loop put together.
         phaseHist.fill(0.0);
-        for (int i = 0; i < n; ++i)
         {
-            const double modPhase = std::fmod(static_cast<double>(i), periodFrames) / periodFrames;
-            const int bin = static_cast<int>(modPhase * kPhaseBins) % kPhaseBins;
-            phaseHist[bin] += static_cast<double>(lmOdf[i]);
+            const double binsPerFrame = static_cast<double>(kPhaseBins) / periodFrames;
+            double phase = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                int bin = static_cast<int>(phase * binsPerFrame);
+                if (bin >= kPhaseBins)
+                    bin = kPhaseBins - 1;
+                phaseHist[bin] += static_cast<double>(weightedLowMidOdf[static_cast<size_t>(i)]);
+
+                phase += 1.0;
+                if (phase >= periodFrames)
+                    phase -= periodFrames;
+            }
         }
 
         double maxPhase = 0.0;
@@ -287,23 +308,25 @@ void BpmDetector::computeTempogram()
                                   phaseHist[(halfIdx + 1) % kPhaseBins] * 0.5;
         const double halfRatio = (maxPhase > 1e-6) ? (halfSmooth / maxPhase) : 0.0;
 
-        // Also inspect 1/2-period autocorrelation check: if T/2 already has huge correlation, candidate may be half-time.
+        // Also inspect 1/2-period autocorrelation check: if T/2 already has huge
+        // correlation, the candidate may be half-time. Only ever used to damp
+        // candidates below 100 BPM, so only computed for those.
         double halfLagCorr = 0.0;
-        const double halfLag = periodFrames * 0.5;
-        if (halfLag >= 8.0)
+        if (bpm < 100.0f)
         {
-            const int hl = static_cast<int>(std::round(halfLag));
-            const int cnt = n - hl;
-            double num = 0.0, eA = 0.0, eB = 0.0;
-            for (int i = 0; i < cnt; ++i)
+            const double halfLag = periodFrames * 0.5;
+            if (halfLag >= 8.0)
             {
-                const float a = odf[i];
-                const float b = sampleFrac(odf, static_cast<double>(i) + halfLag);
-                num += static_cast<double>(a) * static_cast<double>(b);
-                eA += static_cast<double>(a) * static_cast<double>(a);
-                eB += static_cast<double>(b) * static_cast<double>(b);
+                const int hl = static_cast<int>(std::floor(halfLag));
+                if (hl >= 1 && hl + 1 < n)
+                {
+                    const double frac = halfLag - static_cast<double>(hl);
+                    const double num = acfAt(hl) * (1.0 - frac) + acfAt(hl + 1) * frac;
+                    const double eA = prefixEnergy[static_cast<size_t>(n - hl)];
+                    const double eB = energyTotal - prefixEnergy[static_cast<size_t>(hl)];
+                    halfLagCorr = num / (std::sqrt(eA * eB) + 1e-9);
+                }
             }
-            halfLagCorr = num / (std::sqrt(eA * eB) + 1e-9);
         }
 
         // Smooth perceptual prior peaking around 120 BPM (breaks exact 2x octave ambiguity gently).
@@ -318,17 +341,17 @@ void BpmDetector::computeTempogram()
         if (bpm < 100.0f && halfLagCorr > acfScore * 0.72 && halfRatio > 0.50)
             combined *= 0.78;
 
-        scores[c] = combined;
-        bestPhaseFrac[c] = static_cast<double>(maxPhaseIdx) / static_cast<double>(kPhaseBins);
+        candidateScores[static_cast<size_t>(c)] = combined;
+        candidatePhase[static_cast<size_t>(c)] = static_cast<double>(maxPhaseIdx) / static_cast<double>(kPhaseBins);
     }
 
     int bestIdx = 0;
     double bestScore = -1.0;
     for (int c = 0; c < numCandidates; ++c)
     {
-        if (scores[c] > bestScore)
+        if (candidateScores[static_cast<size_t>(c)] > bestScore)
         {
-            bestScore = scores[c];
+            bestScore = candidateScores[static_cast<size_t>(c)];
             bestIdx = c;
         }
     }
@@ -337,9 +360,9 @@ void BpmDetector::computeTempogram()
     double refinedC = static_cast<double>(bestIdx);
     if (bestIdx > 0 && bestIdx < numCandidates - 1)
     {
-        const double s0 = scores[bestIdx - 1];
-        const double s1 = scores[bestIdx];
-        const double s2 = scores[bestIdx + 1];
+        const double s0 = candidateScores[static_cast<size_t>(bestIdx - 1)];
+        const double s1 = candidateScores[static_cast<size_t>(bestIdx)];
+        const double s2 = candidateScores[static_cast<size_t>(bestIdx + 1)];
         const double denom = s0 - 2.0 * s1 + s2;
         if (std::abs(denom) > 1e-12)
             refinedC += std::clamp(0.5 * (s0 - s2) / denom, -0.5, 0.5);
@@ -347,19 +370,32 @@ void BpmDetector::computeTempogram()
 
     const float instantBpm = kMinBpm + static_cast<float>(refinedC) * kBpmStep;
 
-    // Find strongest distinct non-octave-trivial runner-up (at least 6% away).
+    // Runner-up for display: strongest distinct candidate at least 6 % away.
     double secondScore = 0.0;
     float secondBpm = 0.0f;
+    // Rival for *confidence*: the same, but ignoring the octave family, because
+    // half/double time is a one-click /2 or x2 away and is not a competing
+    // tempo class. Without this, an octave sibling made an otherwise certain
+    // estimate report ~55 % confidence.
+    double rivalScore = 0.0;
+
     for (int c = 0; c < numCandidates; ++c)
     {
         const float candBpm = kMinBpm + static_cast<float>(c) * kBpmStep;
         if (std::abs(candBpm - instantBpm) < instantBpm * 0.06f)
             continue;
-        if (scores[c] > secondScore)
+
+        const double score = candidateScores[static_cast<size_t>(c)];
+        if (score > secondScore)
         {
-            secondScore = scores[c];
+            secondScore = score;
             secondBpm = candBpm;
         }
+
+        const double ratio = static_cast<double>(candBpm) / static_cast<double>(instantBpm);
+        const bool octaveSibling = std::abs(ratio - 2.0) < 0.06 || std::abs(ratio - 0.5) < 0.03;
+        if (! octaveSibling && score > rivalScore)
+            rivalScore = score;
     }
 
     recentEstimates.push_back({ instantBpm, static_cast<float>(std::max(0.05, bestScore)) });
@@ -396,14 +432,14 @@ void BpmDetector::computeTempogram()
     // Sync beat phase gently toward detected grid anchor.
     const double periodFrames = (60.0 * odfRateHz) / static_cast<double>(std::max(30.0f, smoothedBpm));
     const double expectedModPhase = std::fmod(static_cast<double>(n), periodFrames) / periodFrames;
-    const double targetPhase = std::fmod(expectedModPhase - bestPhaseFrac[bestIdx] + 1.0, 1.0);
+    const double targetPhase = std::fmod(expectedModPhase - candidatePhase[static_cast<size_t>(bestIdx)] + 1.0, 1.0);
     double phaseErr = targetPhase - beatPhaseAccum;
     if (phaseErr > 0.5) phaseErr -= 1.0;
     if (phaseErr < -0.5) phaseErr += 1.0;
     beatPhaseAccum = std::fmod(beatPhaseAccum + 0.15 * phaseErr + 1.0, 1.0);
 
     const double clarity = std::clamp((bestScore - 0.16) / 0.52, 0.0, 1.0);
-    const double sep = std::clamp((bestScore - secondScore) / 0.16, 0.0, 1.0);
+    const double sep = std::clamp((bestScore - rivalScore) / 0.16, 0.0, 1.0);
     const double warmUp = std::clamp(static_cast<double>(n) / (odfRateHz * 5.0), 0.35, 1.0);
     const float conf = static_cast<float>(std::clamp((0.68 * clarity + 0.32 * sep) * warmUp * 100.0, 0.0, 99.0));
 
