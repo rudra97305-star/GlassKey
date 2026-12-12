@@ -200,7 +200,14 @@ void BpmDetector::computeTempogram()
     }
 
     const double energyTotal = prefixEnergy[n];
-    if (std::sqrt(energyTotal / static_cast<double>(n)) < 0.015)
+
+    // Scale-free sanity check only. Every score below is a ratio (normalised
+    // autocorrelation, phase-histogram contrast, harmonic balance), so the level
+    // of the onset envelope must never decide whether a signal is analysed at
+    // all. An absolute floor here used to silently disable BPM detection for any
+    // quietly attenuated source -- a background tab, a game's music slider, a
+    // -40 dBFS master -- which is exactly the material this tool watches.
+    if (!(energyTotal > 0.0) || !std::isfinite(energyTotal))
         return;
 
     // ------------------------------------------------------------------

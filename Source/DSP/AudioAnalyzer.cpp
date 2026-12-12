@@ -161,6 +161,7 @@ void AudioAnalyzer::resetDspState()
     decimationAccum = 0.0;
     silentSeconds = 0.0;
     activeSeconds = 0.0;
+    loudnessReference = 0.0f;
     wasInExtendedSilence = false;
     hasValidHold = false;
     pushedCurrentTrackToHistory = false;
@@ -465,7 +466,22 @@ void AudioAnalyzer::processDecimatedSamples(const float* samples, int numSamples
                                             (phase == DetectionPhase::WaitingForAudio) ||
                                             (phase == DetectionPhase::Detecting);
 
-            if (rms > 0.0012f)
+            // Activity gate. An absolute threshold alone fails in both directions:
+            // a perfectly good signal from a tab or game turned down to -40 dBFS
+            // reads as silence (so nothing is ever analysed), while an absolute
+            // threshold low enough for it would also analyse a noisy idle device.
+            // Track a slow peak-follower of the recent level instead and treat a
+            // hop as active when it is within ~27 dB of that reference, with a very
+            // low absolute floor (-100 dBFS) so digital silence still reads silent.
+            // The floor has to sit below the quietest real material, otherwise the
+            // gaps between quiet hits are gated out and the ODF loses its time grid.
+            constexpr float kNoiseFloorRms = 1.0e-5f;   // ~ -100 dBFS: digital silence and idle capture only
+            constexpr double kLevelReferenceTau = 2.5;  // seconds
+            loudnessReference = std::max(rms, loudnessReference * static_cast<float>(std::exp(-hopDur / kLevelReferenceTau)));
+            const float relativeFloor = loudnessReference * 0.045f; // ~ -27 dB
+            const bool hopIsActive = rms > std::max(kNoiseFloorRms, relativeFloor);
+
+            if (hopIsActive)
             {
                 if (mode == AnalysisMode::WindowedConclusion && phase == DetectionPhase::WaitingForAudio)
                     currentPhase.store(static_cast<int>(DetectionPhase::Detecting), std::memory_order_release);

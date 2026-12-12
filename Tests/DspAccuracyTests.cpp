@@ -442,6 +442,54 @@ int main(int argc, char* argv[])
               "%, bpmConf=" + juce::String(noiseSnap.bpmConfidence, 1) + "%");
     }
 
+    // 2c. Quiet sources. People analyse audio from a browser tab with the system
+    //     or tab volume turned down, or from a game's music slider. The activity
+    //     gate is absolute, so a perfectly good signal at -40 dBFS used to be
+    //     classified as silence and never analysed at all.
+    {
+        const std::vector<std::pair<std::vector<int>, int>> amProg = {
+            { { 57, 60, 64 }, 45 }, { { 53, 57, 60 }, 41 }, { { 60, 64, 67 }, 48 }, { { 57, 60, 64 }, 45 }
+        };
+
+        const auto loudSong = synthesizeSong(48000.0, 11.0, 128.0, amProg, 440.0, false);
+        const auto loudSnap = runOffline(48000.0, loudSong);
+
+        struct QuietCase { double gainDb; float gain; const char* label; };
+        const QuietCase quietCases[] = {
+            { -20.0, 0.1f, "-20 dBFS" },
+            { -40.0, 0.01f, "-40 dBFS" },
+            { -55.0, 0.0018f, "-55 dBFS" },
+            { -70.0, 0.00032f, "-70 dBFS" }
+        };
+
+        bool allOk = true;
+        juce::String detail;
+
+        for (const auto& qc : quietCases)
+        {
+            auto quietSong = loudSong;
+            for (auto& s : quietSong)
+                s *= qc.gain;
+
+            const auto snap = runOffline(48000.0, quietSong);
+            const bool sameKey = snap.keyValid && (snap.pitchClass == loudSnap.pitchClass) &&
+                                 (snap.isMinor == loudSnap.isMinor);
+            const bool sameBpm = snap.bpmValid &&
+                                 std::abs(snap.displayBpm - loudSnap.displayBpm) <= 1.0f &&
+                                 snap.bpmConfidence >= 90.0f;
+
+            if (!(sameKey && sameBpm))
+                allOk = false;
+
+            detail << qc.label << ": " << snap.keyName
+                   << " conf=" << juce::String(snap.keyConfidence, 1) << "% "
+                   << juce::String(snap.displayBpm, 1) << " BPM"
+                   << " (bpmConf=" << juce::String(snap.bpmConfidence, 1) << "%)  ";
+        }
+
+        check(allOk, "Quiet sources keep full analysis quality (vs " + loudSnap.keyName + ")", detail);
+    }
+
     // 3. Silence hold, track change, and history logging
     {
         const std::vector<std::pair<std::vector<int>, int>> amProg = {

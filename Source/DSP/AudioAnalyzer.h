@@ -186,6 +186,7 @@ private:
     int samplesSinceBpmHop = 0;
     int samplesSinceKeyHop = 0;
 
+    float loudnessReference = 0.0f; // slow peak-follower used by the activity gate
     double silentSeconds = 0.0;
     double activeSeconds = 0.0;
     bool wasInExtendedSilence = false;
