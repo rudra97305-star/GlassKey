@@ -30,6 +30,13 @@ public:
     static constexpr int kFftSize = 1 << kFftOrder;
     static constexpr int kHopSize = 2048;
 
+    // How long a different key has to stay in front before it counts as a new
+    // track. Chord progressions cycle through the same key every few seconds, so
+    // anything shorter reports a "track change" on every loop of a 4-chord
+    // progression (which used to decay confidence to ~55 % five seconds apart).
+    static constexpr double kTrackChangeHoldSeconds = 4.0;
+    static constexpr float kTrackChangeMinConfidence = 55.0f;
+
     KeyDetector();
 
     void prepare(double sampleRate);
@@ -66,6 +73,13 @@ private:
     double totalTonalWeight = 0.0;
     int framesSinceTrackReset = 0;
     bool pendingTrackChange = false;
+
+    // Track-change detection. A change is only reported when the classified key
+    // differs from the one currently held *and keeps differing* for
+    // kTrackChangeHoldSeconds of audio, with real confidence behind it.
+    int heldKeyPc = -1;
+    bool heldKeyIsMinor = false;
+    int framesWithDifferentKey = 0;
 
     KeyAnalysisOutput latestOutput;
 };

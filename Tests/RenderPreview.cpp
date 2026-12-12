@@ -64,9 +64,12 @@ int main(int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI guiInit;
 
+    // Default to the current working directory instead of a hard-coded personal
+    // path, so anyone can regenerate the README screenshots.
     const juce::String outPath = (argc > 1)
                                      ? juce::String(argv[1])
-                                     : "C:/Users/rudra/.gemini/antigravity/scratch/GlassKey/build/ui_preview.png";
+                                     : juce::File::getCurrentWorkingDirectory()
+                                           .getChildFile("ui_preview.png").getFullPathName();
 
     glasskey::GlassKeyAudioProcessor processor;
     processor.setSourceMode(glasskey::AudioSourceMode::PluginMixerInput);

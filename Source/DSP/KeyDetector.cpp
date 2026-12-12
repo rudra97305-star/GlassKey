@@ -23,6 +23,48 @@ constexpr double kTempMinor[12] = { 5.0, 2.0, 3.5, 4.5, 2.0, 4.0, 2.0, 4.5, 3.5,
 constexpr double kEdmaMajor[12] = { 1.00, 0.29, 0.50, 0.27, 0.67, 0.55, 0.31, 0.78, 0.34, 0.56, 0.35, 0.48 };
 constexpr double kEdmaMinor[12] = { 1.00, 0.30, 0.52, 0.78, 0.28, 0.56, 0.30, 0.76, 0.58, 0.32, 0.60, 0.32 };
 
+// ---------------------------------------------------------------------------
+// Key-classification tuning constants.
+//
+// These are the only knobs that change WHICH key is reported. They were tuned
+// against the synthetic fixtures in Tests/DspAccuracyTests.cpp, so run that
+// suite before and after touching any of them. See docs/DSP.md.
+//
+// NOTE: there used to be an unconditional "+0.05" bonus for minor candidates
+// here, which biased every conclusion towards the relative minor and inflated
+// the reported confidence margin. It is gone - the bass/anchor bonuses below
+// are the only disambiguation between relative major and minor.
+// ---------------------------------------------------------------------------
+constexpr double kBassTonicBonus  = 0.34;  // candidate pitch class carries the bass energy
+constexpr double kBassFifthBonus  = 0.04;  // candidate's fifth is in the bass
+constexpr double kPhraseAnchorBonus = 0.24; // matches the bass anchor from the first phrase (~1 s)
+
+// Relative major/minor disambiguation.
+// A relative pair (e.g. F# minor and A major) shares 6 of its 7 scale degrees, so
+// profile correlation alone cannot separate them - it is the single most common
+// wrong answer. The signal that does differ is *which* pitch class the bass and the
+// phrase opening sit on, so each candidate is compared against its relative partner
+// and the bonus is awarded to whichever of the two owns the anchor. Because the term
+// is antisymmetric and depends only on the candidate index, it is stable frame to
+// frame and cannot make the estimate oscillate.
+constexpr double kBassEvidenceWeight   = 0.35;
+constexpr double kAnchorEvidenceWeight = 0.65;
+constexpr double kRelativePairBonus    = 0.25;
+
+constexpr double kQuickAdaptAlpha  = 0.30;  // score EMA while the detector is warming up
+constexpr double kSteadyAdaptAlpha = 0.14;  // score EMA once warmed up (smoother = fewer jumps)
+constexpr int    kQuickAdaptFrames = 45;    // ~1.9 s at 23.4 Hz hop rate
+
+constexpr double kScoreFloor  = 0.15;       // score that maps to 0 % confidence
+constexpr double kScoreSpan   = 0.72;       // score range that maps to 0-100 % confidence
+constexpr double kMarginSpan  = 0.22;       // leader/runner-up margin that maps to 0-100 %
+constexpr double kWarmUpFrames = 36.0;
+constexpr double kBaseQualityWeight   = 0.60;
+constexpr double kMarginQualityWeight = 0.40;
+
+constexpr int    kMinFramesForValid = 8;    // don't report a key from a couple of frames
+constexpr double kMinScoreForValid  = 0.18;
+
 std::array<double, 12> normalizeProfile(const double* src)
 {
     std::array<double, 12> out {};
@@ -96,7 +138,9 @@ constexpr std::array<ChordTemplate, 8> kChordTemplates {{
 KeyDetector::KeyDetector()
 {
     window.resize(kFftSize, 0.0f);
-    // Blackman-Harris / Hann hybrid window gives crisp sidelobe rejection for bass resolution.
+    // Hann (raised-cosine) window. Keeps the -31 dB sidelobe skirt low enough that a
+    // 40 Hz partial two bins away is not smeared into its neighbour when resolving bass
+    // semitones at 48 kHz / 8192 points (5.86 Hz per bin).
     for (int i = 0; i < kFftSize; ++i)
         window[i] = 0.5f * (1.0f - std::cos(2.0f * static_cast<float>(kPi) * static_cast<float>(i) / static_cast<float>(kFftSize - 1)));
 
@@ -126,6 +170,9 @@ void KeyDetector::reset()
     totalTonalWeight = 0.0;
     framesSinceTrackReset = 0;
     pendingTrackChange = false;
+    heldKeyPc = -1;
+    heldKeyIsMinor = false;
+    framesWithDifferentKey = 0;
     latestOutput = KeyAnalysisOutput {};
 }
 
@@ -141,6 +188,7 @@ void KeyDetector::decayForTrackChange()
         s *= 0.25;
     totalTonalWeight *= 0.15;
     framesSinceTrackReset = 0;
+    framesWithDifferentKey = 0;
 }
 
 void KeyDetector::processFrame(const float* timeDomainSamples, int numSamples)
@@ -321,23 +369,11 @@ void KeyDetector::analyzeSpectrum()
         return;
     }
 
-    // Check cosine distance between current 1s energy and accumulated key chroma to catch sudden track switches.
-    double dotProd = 0.0;
-    double normA = 0.0;
-    double normB = 0.0;
-    for (int i = 0; i < 12; ++i)
-    {
-        const double st = shortTermChroma[i] + shortTermBass[i] * 0.6;
-        const double lt = accumulatedMidChroma[i] + accumulatedBassChroma[i] * 0.6;
-        dotProd += st * lt;
-        normA += st * st;
-        normB += lt * lt;
-    }
-    const double sim = (normA > 1e-8 && normB > 1e-8) ? (dotProd / (std::sqrt(normA) * std::sqrt(normB))) : 1.0;
-
-    // Short-term chroma (~0.38s half-life at ~23.4 fps)
+    // Short-term chroma: EMA with a ~0.21 s time constant at the 23.4 Hz hop rate
+    // (decay 0.80 per frame, ~0.13 s half-life), i.e. it tracks the current chord.
     constexpr double kShortDecay = 0.80;
-    // Long-term chroma (~12s window, adaptive faster start during first 3 seconds)
+    // Long-term chroma: time constant ~5.3 s (decay 0.992/frame), ~16 s to fall to 5 %.
+    // The first ~2.5 s use a much faster decay so a fresh Detect converges quickly.
     const double longDecay = (framesSinceTrackReset < 60) ? 0.94 : 0.992;
 
     const double invMidScale = 1.0 / std::max(1e-6, midEnergy + 0.25 * bassEnergy);
@@ -365,9 +401,6 @@ void KeyDetector::analyzeSpectrum()
     totalTonalWeight = totalTonalWeight * longDecay + frameWeight * (1.0 - longDecay);
     ++framesSinceTrackReset;
 
-    if (framesSinceTrackReset > 80 && sim < 0.42 && tonalGate > 0.45)
-        pendingTrackChange = true;
-
     // Expose normalized chroma vectors to UI.
     double maxMid = 1e-9;
     double maxBass = 1e-9;
@@ -388,11 +421,43 @@ void KeyDetector::analyzeSpectrum()
     latestOutput.tuningHz = currentTuningHz;
     latestOutput.centsOffset = currentCentsOffset;
     latestOutput.tonalStrength = static_cast<float>(tonalGate);
-    latestOutput.trackChangeDetected = pendingTrackChange;
-    pendingTrackChange = false;
-
     classifyKey();
     detectChordAndActiveNotes();
+
+    // Track change: the *key* has to change and stay changed. Comparing the
+    // current chord against the accumulated chroma (the old rule) fired on every
+    // loop of a repeating progression, because the accumulated chroma holds all
+    // the chords in the loop and the current chord never matches it well.
+    if (latestOutput.key.valid && latestOutput.key.confidence >= kTrackChangeMinConfidence)
+    {
+        const bool sameAsHeld = (heldKeyPc < 0) ||
+                                (latestOutput.key.pitchClass == heldKeyPc &&
+                                 latestOutput.key.isMinor == heldKeyIsMinor);
+
+        if (sameAsHeld)
+        {
+            framesWithDifferentKey = 0;
+            heldKeyPc = latestOutput.key.pitchClass;
+            heldKeyIsMinor = latestOutput.key.isMinor;
+        }
+        else
+        {
+            ++framesWithDifferentKey;
+
+            const int framesToHold = std::max(8, static_cast<int>(kTrackChangeHoldSeconds * sampleRateHz /
+                                                                  static_cast<double>(kHopSize)));
+            if (framesWithDifferentKey >= framesToHold)
+            {
+                pendingTrackChange = true;
+                framesWithDifferentKey = 0;
+                heldKeyPc = latestOutput.key.pitchClass;
+                heldKeyIsMinor = latestOutput.key.isMinor;
+            }
+        }
+    }
+
+    latestOutput.trackChangeDetected = pendingTrackChange;
+    pendingTrackChange = false;
 }
 
 void KeyDetector::classifyKey()
@@ -431,6 +496,18 @@ void KeyDetector::classifyKey()
 
     const auto& profiles = getProfiles();
 
+    // How strongly a pitch class is anchored by the bass line and by the opening
+    // phrase. This is what separates a key from its relative major/minor.
+    auto tonicEvidence = [&](int pc) -> double
+    {
+        double e = 0.0;
+        if (bassNormInv > 0.0)
+            e += kBassEvidenceWeight * accumulatedBassChroma[pc] * bassNormInv;
+        if (anchorNormInv > 0.0)
+            e += kAnchorEvidenceWeight * initialBassAnchor[pc] * anchorNormInv;
+        return e;
+    };
+
     struct ScoreEntry
     {
         int index;
@@ -455,22 +532,28 @@ void KeyDetector::classifyKey()
         {
             const double bassTonic = accumulatedBassChroma[tonic] * bassNormInv;
             const double bassFifth = accumulatedBassChroma[(tonic + 7) % 12] * bassNormInv;
-            bassBonus += 0.34 * bassTonic + 0.04 * bassFifth;
+            bassBonus += kBassTonicBonus * bassTonic + kBassFifthBonus * bassFifth;
         }
         if (anchorNormInv > 0.0)
         {
             const double anchorTonic = initialBassAnchor[tonic] * anchorNormInv;
-            bassBonus += 0.24 * anchorTonic;
+            bassBonus += kPhraseAnchorBonus * anchorTonic;
         }
 
         corrMaj += bassBonus;
-        // Compensate gently for Major-triad 3rd-harmonic overtone bias in relative minor progressions.
-        corrMin += bassBonus + 0.05;
+        corrMin += bassBonus;
+
+        // Antisymmetric relative-pair tie-break (see kRelativePairBonus above).
+        if (bassNormInv > 0.0 || anchorNormInv > 0.0)
+        {
+            corrMaj += kRelativePairBonus * (tonicEvidence(tonic) - tonicEvidence((tonic + 9) % 12));
+            corrMin += kRelativePairBonus * (tonicEvidence(tonic) - tonicEvidence((tonic + 3) % 12));
+        }
 
         const int idxMaj = tonic;
         const int idxMin = tonic + 12;
 
-        const double scoreAlpha = (framesSinceTrackReset < 45) ? 0.30 : 0.14;
+        const double scoreAlpha = (framesSinceTrackReset < kQuickAdaptFrames) ? kQuickAdaptAlpha : kSteadyAdaptAlpha;
         smoothedKeyScores[idxMaj] = smoothedKeyScores[idxMaj] * (1.0 - scoreAlpha) + corrMaj * scoreAlpha;
         smoothedKeyScores[idxMin] = smoothedKeyScores[idxMin] * (1.0 - scoreAlpha) + corrMin * scoreAlpha;
 
@@ -493,13 +576,15 @@ void KeyDetector::classifyKey()
     res.runnerUpIsMinor = (second.index >= 12);
 
     const double margin = std::max(0.0, best.score - second.score);
-    const double baseQuality = std::clamp((best.score - 0.15) / 0.72, 0.0, 1.0);
-    const double marginQuality = std::clamp(margin / 0.22, 0.0, 1.0);
-    const double warmUp = std::clamp(static_cast<double>(framesSinceTrackReset) / 36.0, 0.15, 1.0);
+    const double baseQuality = std::clamp((best.score - kScoreFloor) / kScoreSpan, 0.0, 1.0);
+    const double marginQuality = std::clamp(margin / kMarginSpan, 0.0, 1.0);
+    const double warmUp = std::clamp(static_cast<double>(framesSinceTrackReset) / kWarmUpFrames, 0.15, 1.0);
 
-    res.confidence = static_cast<float>(std::clamp((0.60 * baseQuality + 0.40 * marginQuality) * warmUp * 100.0, 0.0, 99.0));
-    res.runnerUpConfidence = static_cast<float>(std::clamp(std::max(0.0, (second.score - 0.15) / 0.72) * warmUp * 95.0, 0.0, 95.0));
-    res.valid = (framesSinceTrackReset >= 8 && best.score > 0.18);
+    res.confidence = static_cast<float>(std::clamp((kBaseQualityWeight * baseQuality + kMarginQualityWeight * marginQuality)
+                                                       * warmUp * 100.0, 0.0, 99.0));
+    res.runnerUpConfidence = static_cast<float>(std::clamp(std::max(0.0, (second.score - kScoreFloor) / kScoreSpan)
+                                                               * warmUp * 95.0, 0.0, 95.0));
+    res.valid = (framesSinceTrackReset >= kMinFramesForValid && best.score > kMinScoreForValid);
 
     latestOutput.key = res;
 }

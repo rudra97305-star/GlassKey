@@ -4,6 +4,7 @@
 #include "Audio/WindowsLoopbackCapture.h"
 
 #include <juce_core/juce_core.h>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <random>
@@ -144,6 +145,33 @@ std::vector<float> synthesizeSong(double sampleRate,
     return audio;
 }
 
+// One sustained chord with a bass root, used by the chord-naming fixture.
+std::vector<float> synthesizeChord(double sampleRate, double durationSec,
+                                   const std::vector<int>& notes, int bassNote, double a4Hz = 440.0)
+{
+    std::vector<float> audio(static_cast<size_t>(durationSec * sampleRate), 0.0f);
+    const auto toHz = [a4Hz](int midi) { return a4Hz * std::pow(2.0, (midi - 69) / 12.0); };
+
+    for (size_t i = 0; i < audio.size(); ++i)
+    {
+        const double t = static_cast<double>(i) / sampleRate;
+        double v = 0.0;
+        for (const int m : notes)
+        {
+            const double f = toHz(m);
+            v += 0.65 * std::sin(2.0 * juce::MathConstants<double>::pi * f * t) +
+                 0.22 * std::sin(4.0 * juce::MathConstants<double>::pi * f * t);
+        }
+        v /= static_cast<double>(notes.size());
+        const double bf = toHz(bassNote);
+        v += 0.45 * (0.7 * std::sin(2.0 * juce::MathConstants<double>::pi * bf * t) +
+                     0.3 * std::sin(4.0 * juce::MathConstants<double>::pi * bf * t));
+        const double env = std::min(1.0, std::min(t / 0.02, (durationSec - t) / 0.05));
+        audio[i] += static_cast<float>(v * env * 0.35);
+    }
+    return audio;
+}
+
 glasskey::AnalysisSnapshot runOffline(double sampleRate, const std::vector<float>& audio)
 {
     glasskey::MonoAudioRingBuffer rb;
@@ -176,6 +204,137 @@ int main(int argc, char* argv[])
             ++failures;
         }
     };
+
+    // 0. Music-theory tables: the Camelot wheel, enharmonic spelling, relative
+    //    keys and scale masks are pure functions that every displayed result
+    //    depends on, but a wrong entry in them fails silently forever.
+    {
+        int camelotPermutationErrors = 0;
+        int relativeNumberErrors = 0;
+        int wheelErrors = 0;
+
+        std::array<bool, 13> seenMajor {}, seenMinor {};
+        for (int pc = 0; pc < 12; ++pc)
+        {
+            const int majNum = glasskey::MusicalTheory::camelotNumber(pc, false);
+            const int minNum = glasskey::MusicalTheory::camelotNumber(pc, true);
+
+            if (majNum < 1 || majNum > 12 || seenMajor[static_cast<size_t>(majNum)]) ++camelotPermutationErrors;
+            if (minNum < 1 || minNum > 12 || seenMinor[static_cast<size_t>(minNum)]) ++camelotPermutationErrors;
+            if (majNum >= 1 && majNum <= 12) seenMajor[static_cast<size_t>(majNum)] = true;
+            if (minNum >= 1 && minNum <= 12) seenMinor[static_cast<size_t>(minNum)] = true;
+
+            // A relative pair always shares one Camelot number: A minor (8A) / C major (8B).
+            int relPc = 0;
+            bool relIsMinor = false;
+            glasskey::MusicalTheory::relativeKey(pc, true, relPc, relIsMinor);
+            if (relIsMinor || glasskey::MusicalTheory::camelotNumber(relPc, false) != minNum)
+                ++relativeNumberErrors;
+
+            // The numbers advance by one per perfect fifth (7 semitones), which is the
+            // structure of the wheel itself, so transposing by k semitones must move the
+            // number by (7 * k) mod 12. This validates the whole table in one go
+            // (e.g. 8B C major -> 9B G major at +7, -> 3B Db major at +1).
+            for (const int k : { 1, 2, 5, 7 })
+            {
+                const int shift = (7 * k) % 12;
+                const int expectedMaj = ((majNum - 1 + shift) % 12) + 1;
+                const int expectedMin = ((minNum - 1 + shift) % 12) + 1;
+                if (glasskey::MusicalTheory::camelotNumber((pc + k) % 12, false) != expectedMaj)
+                    ++wheelErrors;
+                if (glasskey::MusicalTheory::camelotNumber((pc + k) % 12, true) != expectedMin)
+                    ++wheelErrors;
+            }
+        }
+
+        check(camelotPermutationErrors == 0 && relativeNumberErrors == 0 && wheelErrors == 0,
+              "Camelot wheel tables",
+              "permutationErrors=" + juce::String(camelotPermutationErrors) +
+              ", relativeErrors=" + juce::String(relativeNumberErrors) +
+              ", transpositionErrors=" + juce::String(wheelErrors));
+
+        // Spot checks against the published wheel.
+        const bool spot =
+            glasskey::MusicalTheory::camelotCode(0, false) == "8B" &&   // C major
+            glasskey::MusicalTheory::camelotCode(9, true) == "8A" &&    // A minor
+            glasskey::MusicalTheory::camelotCode(6, true) == "11A" &&   // F# minor
+            glasskey::MusicalTheory::camelotCode(3, false) == "5B" &&   // Eb major
+            glasskey::MusicalTheory::camelotCode(1, true) == "12A";     // C# minor
+        check(spot, "Camelot spot checks", "8B/8A/11A/5B/12A");
+
+        // Relative key round trip: minor --(+3)--> major --(+9)--> minor.
+        const bool relativeOk =
+            glasskey::MusicalTheory::formatKeyName(0, false) == "C Major" &&
+            glasskey::MusicalTheory::formatKeyName(6, true, glasskey::EnharmonicMode::Auto, true) == "F#m";
+        int relA = 0;
+        bool relAMinor = true;
+        glasskey::MusicalTheory::relativeKey(9, true, relA, relAMinor);   // A minor -> C major
+        const bool relativeOk2 = (relA == 0 && !relAMinor);
+        check(relativeOk && relativeOk2, "Key naming & relative keys", "C Major / F#m / Am->C");
+
+        // Enharmonic spelling and scale masks.
+        const bool spellingOk =
+            glasskey::MusicalTheory::noteName(6, false) == "F#" &&
+            glasskey::MusicalTheory::noteName(6, true) == "Gb" &&
+            glasskey::MusicalTheory::shouldUseFlatsForKey(5, false) &&    // F major: flats
+            !glasskey::MusicalTheory::shouldUseFlatsForKey(2, false) &&   // D major: sharps
+            glasskey::MusicalTheory::shouldUseFlatsForKey(3, false);      // Eb major: flats
+
+        const auto popcount = [](uint16_t mask)
+        {
+            int n = 0;
+            for (int i = 0; i < 16; ++i) n += (mask >> i) & 1;
+            return n;
+        };
+        const uint16_t cMajorMask = glasskey::MusicalTheory::scaleBitmask(0, false);
+        const uint16_t aMinorMask = glasskey::MusicalTheory::scaleBitmask(9, true);
+        const bool masksOk = popcount(cMajorMask) == 7 && popcount(aMinorMask) == 7 &&
+                             (cMajorMask & (1u << 0)) && (cMajorMask & (1u << 4)) && (cMajorMask & (1u << 7)) &&
+                             (aMinorMask & (1u << 9)) && (aMinorMask & (1u << 0)) && (aMinorMask & (1u << 4)) &&
+                             cMajorMask == aMinorMask;   // C major and A minor share a note set
+        check(spellingOk && masksOk, "Enharmonic spelling & scale masks", "F#/Gb, F/Eb flats, 7-note masks");
+    }
+
+    // 0b. Lock-free ring buffer: wraparound, overflow accounting, generation bumps.
+    {
+        glasskey::MonoAudioRingBuffer rb(1024);
+        std::vector<float> out(2048, -1.0f);
+        std::vector<float> chunk(700, 0.25f);
+
+        const int firstPush = rb.push(chunk.data(), 700);
+        const int secondPush = rb.push(chunk.data(), 700);   // only part of this fits
+        const uint64_t droppedAfterOverflow = rb.getDroppedSamples();
+        const int readBack = rb.pop(out.data(), static_cast<int>(out.size()));
+
+        // Contract: every sample is either written or counted as dropped, and a
+        // full read returns exactly what was written. (AbstractFifo keeps one
+        // slot free, so the split between the two pushes is its business.)
+        bool bufferOk = (firstPush == 700) && (secondPush > 0) && (secondPush < 700) &&
+                        (static_cast<uint64_t>(secondPush) + droppedAfterOverflow == 700) &&
+                        (readBack == firstPush + secondPush) && (rb.getNumReady() == 0);
+
+        // Wraparound: interleave writes/reads past the end of the storage many times.
+        for (int i = 0; i < 50; ++i)
+        {
+            rb.push(chunk.data(), 400);
+            if (rb.pop(out.data(), 400) != 400)
+                bufferOk = false;
+        }
+        if (rb.getNumReady() != 0)
+            bufferOk = false;
+
+        const uint32_t genBefore = rb.getGeneration();
+        rb.setSampleRate(44100.0);
+        const bool rateOk = std::abs(rb.getSampleRate() - 44100.0) < 1.0 && rb.getGeneration() == genBefore + 1;
+
+        rb.reset();
+        const bool resetOk = rb.getDroppedSamples() == 0 && rb.getGeneration() == genBefore + 2;
+
+        check(bufferOk && rateOk && resetOk,
+              "MonoAudioRingBuffer wraparound/overflow/generation",
+              "dropped=" + juce::String(static_cast<int>(droppedAfterOverflow)) +
+              ", wraparound=ok, genBump=" + juce::String(resetOk ? "ok" : "FAIL"));
+    }
 
     // 1. BPM tests across genres & sample rates
     {
@@ -281,6 +440,173 @@ int main(int argc, char* argv[])
                   "detected=" + snap.keyName + " (" + snap.camelot + "), conf=" + juce::String(snap.keyConfidence, 1) +
                   "%, tuning=" + juce::String(snap.tuningHz, 1) + "Hz");
         }
+    }
+
+    // 2b. Negative controls. Without these, a detector that always returns
+    //     *something* would still pass every check above.
+    {
+        const std::vector<float> silence(static_cast<size_t>(8.0 * 48000.0), 0.0f);
+        const auto silenceSnap = runOffline(48000.0, silence);
+        const bool silenceOk = !silenceSnap.keyValid && !silenceSnap.bpmValid && silenceSnap.chordName.isEmpty();
+
+        std::vector<float> noise(static_cast<size_t>(8.0 * 48000.0), 0.0f);
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        for (auto& v : noise)
+            v = dist(rng);
+
+        const auto noiseSnap = runOffline(48000.0, noise);
+        // Broadband noise holds no key and no pulse, so whatever it reports must
+        // at least be reported with low confidence.
+        const bool noiseOk = (!noiseSnap.keyValid || noiseSnap.keyConfidence < 75.0f) &&
+                             (!noiseSnap.bpmValid || noiseSnap.bpmConfidence < 75.0f);
+
+        check(silenceOk && noiseOk,
+              "Negative controls (silence / white noise)",
+              "silence: keyValid=" + juce::String(silenceSnap.keyValid ? 1 : 0) +
+              " bpmValid=" + juce::String(silenceSnap.bpmValid ? 1 : 0) +
+              ", noise: key=" + noiseSnap.keyName + " conf=" + juce::String(noiseSnap.keyConfidence, 1) +
+              "%, bpmConf=" + juce::String(noiseSnap.bpmConfidence, 1) + "%");
+    }
+
+    // 2c. Quiet sources. People analyse audio from a browser tab with the system
+    //     or tab volume turned down, or from a game's music slider. The activity
+    //     gate is absolute, so a perfectly good signal at -40 dBFS used to be
+    //     classified as silence and never analysed at all.
+    {
+        const std::vector<std::pair<std::vector<int>, int>> amProg = {
+            { { 57, 60, 64 }, 45 }, { { 53, 57, 60 }, 41 }, { { 60, 64, 67 }, 48 }, { { 57, 60, 64 }, 45 }
+        };
+
+        const auto loudSong = synthesizeSong(48000.0, 11.0, 128.0, amProg, 440.0, false);
+        const auto loudSnap = runOffline(48000.0, loudSong);
+
+        struct QuietCase { double gainDb; float gain; const char* label; };
+        const QuietCase quietCases[] = {
+            { -20.0, 0.1f, "-20 dBFS" },
+            { -40.0, 0.01f, "-40 dBFS" },
+            { -55.0, 0.0018f, "-55 dBFS" },
+            { -70.0, 0.00032f, "-70 dBFS" }
+        };
+
+        bool allOk = true;
+        juce::String detail;
+
+        for (const auto& qc : quietCases)
+        {
+            auto quietSong = loudSong;
+            for (auto& s : quietSong)
+                s *= qc.gain;
+
+            const auto snap = runOffline(48000.0, quietSong);
+            const bool sameKey = snap.keyValid && (snap.pitchClass == loudSnap.pitchClass) &&
+                                 (snap.isMinor == loudSnap.isMinor);
+            const bool sameBpm = snap.bpmValid &&
+                                 std::abs(snap.displayBpm - loudSnap.displayBpm) <= 1.0f &&
+                                 snap.bpmConfidence >= 90.0f;
+
+            if (!(sameKey && sameBpm))
+                allOk = false;
+
+            detail << qc.label << ": " << snap.keyName
+                   << " conf=" << juce::String(snap.keyConfidence, 1) << "% "
+                   << juce::String(snap.displayBpm, 1) << " BPM"
+                   << " (bpmConf=" << juce::String(snap.bpmConfidence, 1) << "%)  ";
+        }
+
+        check(allOk, "Quiet sources keep full analysis quality (vs " + loudSnap.keyName + ")", detail);
+    }
+
+    // 2d. Chord naming. The chord readout is one of the three things the UI puts
+    //     front and centre, and it was only covered by a single Am7 check, so a
+    //     regression in template ordering or the root bonus could rename every
+    //     chord without any test noticing.
+    {
+        struct ChordCase { const char* expected; std::vector<int> notes; int bass; };
+        const ChordCase chordCases[] = {
+            { "F#m",   { 54, 57, 61 }, 42 },
+            { "Bm",    { 59, 62, 66 }, 47 },
+            { "C#m",   { 61, 64, 68 }, 49 },
+            { "Am7",   { 57, 60, 64, 67 }, 45 },
+            { "C",     { 60, 64, 67 }, 36 },
+            { "G",     { 55, 59, 62 }, 43 },
+            { "Dmaj7", { 50, 54, 57, 61 }, 38 },
+            { "Esus4", { 52, 57, 59 }, 40 },
+            { "G5",    { 55, 62 }, 43 },
+            { "Bdim",  { 59, 62, 65 }, 47 }
+        };
+
+        int wrong = 0;
+        juce::String detail;
+        for (const auto& cc : chordCases)
+        {
+            const auto audio = synthesizeChord(48000.0, 3.0, cc.notes, cc.bass);
+            const auto snap = runOffline(48000.0, audio);
+            if (snap.chordName != juce::String(cc.expected))
+            {
+                ++wrong;
+                detail << cc.expected << "->" << (snap.chordName.isEmpty() ? "none" : snap.chordName) << "  ";
+            }
+        }
+
+        check(wrong == 0, "Chord naming (triads, sevenths, sus, power, dim)",
+              wrong == 0 ? juce::String(static_cast<int>(std::size(chordCases))) + "/10 named correctly"
+                         : juce::String(wrong) + " wrong: " + detail);
+    }
+
+    // 2e. Track-change detection. Continuous mode used to report a track change
+    //     -- decaying both detectors by ~75 %, bumping the generation id and
+    //     pushing a history row -- on every loop of a repeating chord
+    //     progression, because it compared the current chord with the accumulated
+    //     chroma. A loop must be stable; a genuinely different key must not be.
+    {
+        const std::vector<std::pair<std::vector<int>, int>> amProg = {
+            { { 57, 60, 64 }, 45 }, { { 53, 57, 60 }, 41 }, { { 60, 64, 67 }, 48 }, { { 57, 60, 64 }, 45 }
+        };
+        const std::vector<std::pair<std::vector<int>, int>> fSharpProg = {
+            { { 54, 57, 61 }, 42 }, { { 59, 62, 66 }, 47 }, { { 61, 64, 68 }, 49 }, { { 54, 57, 61 }, 42 }
+        };
+
+        glasskey::MonoAudioRingBuffer rbA;
+        glasskey::AudioAnalyzer loopAnalyzer(rbA);
+        loopAnalyzer.prepareOffline(48000.0);
+        loopAnalyzer.setAnalysisMode(glasskey::AnalysisMode::Continuous);
+
+        const uint32_t loopBaselineGen = loopAnalyzer.getSnapshot().trackGenerationId;
+        const auto loop = synthesizeSong(48000.0, 20.0, 128.0, amProg, 440.0, false);
+        for (size_t off = 0; off < loop.size(); off += 512)
+            loopAnalyzer.processOfflineBlock(loop.data() + off, static_cast<int>(std::min<size_t>(512, loop.size() - off)));
+
+        const auto loopSnap = loopAnalyzer.getSnapshot();
+        const bool loopIsStable = loopSnap.trackGenerationId == loopBaselineGen &&
+                                  loopAnalyzer.getHistory().empty() &&
+                                  loopSnap.bpmConfidence >= 90.0f &&
+                                  loopSnap.displayBpm > 0.0f;
+
+        // Same audio path, but the key really does change (Am loop -> F#m loop).
+        glasskey::MonoAudioRingBuffer rbB;
+        glasskey::AudioAnalyzer switchAnalyzer(rbB);
+        switchAnalyzer.prepareOffline(48000.0);
+        switchAnalyzer.setAnalysisMode(glasskey::AnalysisMode::Continuous);
+
+        const uint32_t switchBaselineGen = switchAnalyzer.getSnapshot().trackGenerationId;
+        const auto firstHalf = synthesizeSong(48000.0, 9.0, 128.0, amProg, 440.0, false);
+        const auto secondHalf = synthesizeSong(48000.0, 9.0, 122.0, fSharpProg, 440.0, false);
+        for (const auto* song : { &firstHalf, &secondHalf })
+            for (size_t off = 0; off < song->size(); off += 512)
+                switchAnalyzer.processOfflineBlock(song->data() + off, static_cast<int>(std::min<size_t>(512, song->size() - off)));
+
+        const auto switchSnap = switchAnalyzer.getSnapshot();
+        const bool switchIsDetected = switchSnap.trackGenerationId > switchBaselineGen &&
+                                      switchSnap.keyValid && switchSnap.pitchClass == 6 && switchSnap.isMinor;
+
+        check(loopIsStable && switchIsDetected,
+              "Track-change detection (loop is stable, real switch fires)",
+              "loop: gen=" + juce::String(static_cast<int>(loopSnap.trackGenerationId)) +
+              " history=" + juce::String(static_cast<int>(loopAnalyzer.getHistory().size())) +
+              " bpmConf=" + juce::String(loopSnap.bpmConfidence, 1) + "%"
+              ", switch: gen=" + juce::String(static_cast<int>(switchSnap.trackGenerationId)) +
+              " key=" + switchSnap.keyName);
     }
 
     // 3. Silence hold, track change, and history logging
@@ -410,7 +736,74 @@ int main(int argc, char* argv[])
               ", concluded2=" + concluded2.keyName + " " + juce::String(concluded2.displayBpm, 1) + " BPM");
     }
 
-    // 4. Windows audio enumeration & loopback capture lifecycle smoke check
+    // 3d. Threaded path. Everything above drives processOfflineBlock() directly,
+    //     which bypasses the ring buffer, run() and every atomic flag - i.e. the
+    //     code path users actually run. This exercises that path, including
+    //     resetAnalysis() racing the analysis thread mid-frame.
+    {
+        glasskey::MonoAudioRingBuffer rb(1 << 20);
+        glasskey::AudioAnalyzer analyzer(rb);
+        analyzer.setAnalysisMode(glasskey::AnalysisMode::Continuous);
+        analyzer.startAnalyzer();
+
+        const std::vector<std::pair<std::vector<int>, int>> amProg = {
+            { { 57, 60, 64 }, 45 }, { { 53, 57, 60 }, 41 }, { { 60, 64, 67 }, 48 }, { { 57, 60, 64 }, 45 }
+        };
+        const std::vector<std::pair<std::vector<int>, int>> fSharpProg = {
+            { { 54, 57, 61 }, 42 }, { { 59, 62, 66 }, 47 }, { { 61, 64, 68 }, 49 }, { { 54, 57, 61 }, 42 }
+        };
+
+        const auto stormAudio = synthesizeSong(48000.0, 2.0, 128.0, amProg, 440.0, false);
+
+        // Hammer resetAnalysis() while audio is queued in the ring buffer. Before
+        // the fix this cleared the std::deque-backed ODF buffers from this thread
+        // while computeTempogram() indexed them on the analysis thread.
+        for (int round = 0; round < 40; ++round)
+        {
+            rb.push(stormAudio.data(), static_cast<int>(stormAudio.size()));
+            analyzer.resetAnalysis();
+            juce::Thread::sleep(2);
+        }
+
+        analyzer.setAnalysisMode(glasskey::AnalysisMode::WindowedConclusion);
+        analyzer.setDetectDurationSeconds(12.0f);
+        analyzer.startDetection();
+        juce::Thread::sleep(80);   // let run() drain the buffer and publish WaitingForAudio
+
+        const auto song = synthesizeSong(48000.0, 12.6, 128.0, fSharpProg, 440.0, false);
+        for (size_t off = 0; off < song.size(); off += 1024)
+        {
+            rb.push(song.data() + off, static_cast<int>(std::min<size_t>(1024, song.size() - off)));
+            juce::Thread::sleep(1);
+        }
+
+        // Budget is 40 s of wall clock because this path is also run under
+        // ThreadSanitizer, which slows the analysis thread by an order of
+        // magnitude. A healthy build breaks out of the loop in about a second.
+        glasskey::AnalysisSnapshot snap;
+        for (int i = 0; i < 1600; ++i)
+        {
+            snap = analyzer.getSnapshot();
+            if (snap.phase == glasskey::DetectionPhase::Concluded)
+                break;
+            juce::Thread::sleep(25);
+        }
+        analyzer.stopAnalyzer();
+
+        const bool ok = snap.phase == glasskey::DetectionPhase::Concluded &&
+                        snap.keyValid && snap.pitchClass == 6 && snap.isMinor &&
+                        std::abs(snap.displayBpm - 128.0f) <= 0.8f;
+        check(ok,
+              "Threaded analyzer (ring buffer + reset race + Detect)",
+              "phase=" + juce::String(static_cast<int>(snap.phase)) + " key=" + snap.keyName +
+              " bpm=" + juce::String(snap.displayBpm, 1));
+    }
+
+#if defined(_WIN32)
+    // 4. Windows audio enumeration & loopback capture lifecycle smoke check.
+    // This is a machine-dependent integration probe (it needs a render endpoint
+    // and a WASAPI session), so it is guarded: on Linux/macOS the DSP half of
+    // this suite must still run green in CI.
     {
         const auto devices = glasskey::ProcessAudioEnumerator::enumerateOutputDevices();
         const auto apps = glasskey::ProcessAudioEnumerator::enumerateAudioApps();
@@ -440,6 +833,10 @@ int main(int argc, char* argv[])
               "sys=" + stSys.activeSourceName + " (" + stSys.detailMessage + "), autoBrowser=" +
               stBrowser.activeSourceName + " (" + stBrowser.detailMessage + ")");
     }
+#else
+    std::cout << "[SKIP] Windows Loopback Capture Smoke Test (not on Windows)\n";
+    std::cout << "[SKIP] Process/device enumeration smoke checks (not on Windows)\n";
+#endif
 
     if (argc > 1 && juce::String(argv[1]) == "--probe-live")
     {

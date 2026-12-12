@@ -8,3 +8,11 @@ third_party/
 *.vcxproj*
 .vs/
 CMakeUserPresets.json
+cmake-build-*/
+compile_commands.json
+.idea/
+.DS_Store
+*.pdb
+*.ilk
+*.exp
+*.lib

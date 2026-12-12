@@ -2,6 +2,10 @@
 #include <algorithm>
 #include <cmath>
 
+#ifndef GLASSKEY_VERSION_STRING
+    #define GLASSKEY_VERSION_STRING "0.0.0-dev"
+#endif
+
 namespace glasskey
 {
 
@@ -60,12 +64,9 @@ GlassKeyAudioProcessorEditor::GlassKeyAudioProcessorEditor(GlassKeyAudioProcesso
 
     bind(lockButton, [this]()
     {
-        if (currentSnap.analysisMode == AnalysisMode::WindowedConclusion)
-        {
-            // Quick copy shortcut when in windowed mode
-            copyKeyBpmButton.triggerClick();
-            return;
-        }
+        // A button labelled "Lock" only ever locks. (It used to relaunch the Copy
+        // action in windowed mode, which made the same widget mean two unrelated
+        // things and gave Copy a second, invisible entry point.)
         const bool next = !processor.getAnalyzer().isLocked();
         processor.getAnalyzer().setLocked(next);
         lockButton.setActiveState(next);
@@ -107,8 +108,12 @@ GlassKeyAudioProcessorEditor::GlassKeyAudioProcessorEditor(GlassKeyAudioProcesso
     addAndMakeVisible(pianoView);
     addAndMakeVisible(historyView);
 
+    // The resize limits in applyCompactMode() were dead code until this call:
+    // without setResizable() the host keeps the editor at a fixed size.
+    setResizable(true, true);
+
     compactMode = processor.isCompactMode();
-    applyCompactMode(compactMode);
+    applyCompactMode(compactMode, true);
     timerCallback();
     startTimerHz(30);
 }
@@ -153,8 +158,21 @@ void GlassKeyAudioProcessorEditor::setActiveTab(ActiveTab tab)
     applyCompactMode(compactMode);
 }
 
-void GlassKeyAudioProcessorEditor::applyCompactMode(bool compact)
+void GlassKeyAudioProcessorEditor::updateRailLockVisibility()
 {
+    // In windowed mode the conclusion is already locked by finalizeWindowedConclusion(),
+    // so a Lock toggle would be a no-op button. Hide it and let Reset/Pin fill the row.
+    const bool showLock = !compactMode && currentSnap.analysisMode == AnalysisMode::Continuous;
+    if (lockButton.isVisible() != showLock)
+    {
+        lockButton.setVisible(showLock);
+        resized();
+    }
+}
+
+void GlassKeyAudioProcessorEditor::applyCompactMode(bool compact, bool forceGeometry)
+{
+    const bool modeChanged = (compactMode != compact) || forceGeometry;
     compactMode = compact;
     processor.setCompactMode(compact);
     compactButton.setButtonText(compact ? "Expand" : "Mini Bar");
@@ -194,16 +212,24 @@ void GlassKeyAudioProcessorEditor::applyCompactMode(bool compact)
     dur12sBtn.setVisible(fullSettings);
     dur15sBtn.setVisible(fullSettings);
 
-    if (compact)
+    if (modeChanged)
     {
-        setResizeLimits(580, 128, 840, 164);
-        setSize(680, 138);
+        // Only touch the window geometry when the compact state actually changes,
+        // so switching Studio <-> Settings no longer snaps the window back to its
+        // default size.
+        if (compact)
+        {
+            setResizeLimits(580, 128, 840, 164);
+            setSize(680, 138);
+        }
+        else
+        {
+            setResizeLimits(840, 550, 1280, 840);
+            setSize(940, 612);
+        }
     }
-    else
-    {
-        setResizeLimits(840, 550, 1280, 840);
-        setSize(940, 612);
-    }
+
+    updateRailLockVisibility();
     resized();
     repaint();
 }
@@ -301,10 +327,18 @@ void GlassKeyAudioProcessorEditor::showSourceMenu(juce::Component* target)
 void GlassKeyAudioProcessorEditor::timerCallback()
 {
     currentCapture = processor.getCapture().getStatus();
-    processor.getAnalyzer().setCurrentSourceLabel(currentCapture.activeSourceName);
-
     currentSnap = processor.getAnalyzer().getSnapshot();
     currentHostBpm = processor.getHostBpm();
+
+    // The source label and the detection history change a handful of times per
+    // minute, not 30 times a second. Refreshing them on a slow tick avoids copying
+    // the whole history deque (with its juce::Strings) under a mutex every frame.
+    const bool slowTick = (++ticksSinceHistoryRefresh >= 15); // ~2 Hz at 30 Hz
+    if (slowTick)
+    {
+        ticksSinceHistoryRefresh = 0;
+        processor.getAnalyzer().setCurrentSourceLabel(currentCapture.activeSourceName);
+    }
     smoothedLevel = smoothedLevel * 0.72f + std::clamp(currentSnap.rmsLevel * 3.8f, 0.0f, 1.0f) * 0.28f;
 
     const bool live = currentCapture.hasLiveSignal || currentSnap.isAnalyzing;
@@ -315,6 +349,12 @@ void GlassKeyAudioProcessorEditor::timerCallback()
         srcText = "Auto Browser";
     else if (currentCapture.isProcessIsolated)
         srcText << " (Isolated)";
+
+    // A failing process-loopback falls back to system loopback, which puts the
+    // DAW's own audio back in the analysis - make that visible in the main view.
+    if (currentCapture.usingFallbackSystemLoopback && !compactMode)
+        srcText << " - includes DAW";
+
     sourceStatusChip.setButtonText(srcText);
 
     // Update primary Detect CTA label & state
@@ -348,16 +388,9 @@ void GlassKeyAudioProcessorEditor::timerCallback()
     navStudioButton.setActiveState(activeTab == ActiveTab::Studio);
     navSettingsButton.setActiveState(activeTab == ActiveTab::Settings);
 
-    if (currentSnap.analysisMode == AnalysisMode::WindowedConclusion)
-    {
-        lockButton.setButtonText("Copy");
-        lockButton.setActiveState(false);
-    }
-    else
-    {
-        lockButton.setActiveState(currentSnap.isLocked);
-        lockButton.setButtonText(currentSnap.isLocked ? "Locked" : "Lock");
-    }
+    lockButton.setActiveState(currentSnap.isLocked);
+    lockButton.setButtonText(currentSnap.isLocked ? "Locked" : "Lock");
+    updateRailLockVisibility();
 
     const auto enh = processor.getAnalyzer().getEnharmonicMode();
     enharmonicButton.setButtonText(enh == EnharmonicMode::Auto ? "Auto #/b"
@@ -390,7 +423,8 @@ void GlassKeyAudioProcessorEditor::timerCallback()
         {
             chromaView.updateData(currentSnap, enh);
             pianoView.updateData(currentSnap, enh);
-            historyView.setEntries(processor.getAnalyzer().getHistory());
+            if (slowTick)
+                historyView.setEntries(processor.getAnalyzer().getHistory());
         }
     }
 
@@ -448,11 +482,17 @@ void GlassKeyAudioProcessorEditor::resized()
         orbitalArtwork.setBounds(rr.removeFromTop(artSide).toNearestInt());
 
         auto botBtns = rr.removeFromBottom(28.0f);
-        const float bw = (botBtns.getWidth() - 10.0f) / 3.0f;
-        lockButton.setBounds(botBtns.removeFromLeft(bw).toNearestInt());
-        botBtns.removeFromLeft(5.0f);
+        constexpr float kGap = 5.0f;
+        const int columns = lockButton.isVisible() ? 3 : 2;
+        const float bw = (botBtns.getWidth() - kGap * static_cast<float>(columns - 1))
+                             / static_cast<float>(columns);
+        if (lockButton.isVisible())
+        {
+            lockButton.setBounds(botBtns.removeFromLeft(bw).toNearestInt());
+            botBtns.removeFromLeft(kGap);
+        }
         resetButton.setBounds(botBtns.removeFromLeft(bw).toNearestInt());
-        botBtns.removeFromLeft(5.0f);
+        botBtns.removeFromLeft(kGap);
         pinHistoryButton.setBounds(botBtns.toNearestInt());
     }
 
@@ -671,7 +711,9 @@ void GlassKeyAudioProcessorEditor::paintRightColumn(juce::Graphics& g)
 
     if (currentHostBpm > 10.0)
     {
-        const bool matched = currentSnap.bpmValid && std::abs(currentSnap.displayBpm - static_cast<float>(juce::roundToInt(currentHostBpm))) <= 0.5f;
+        // Compare unrounded tempos: displayBpm is an integer, so comparing two
+        // rounded integers can only ever report "equal" or "off by >= 1".
+        const bool matched = currentSnap.bpmValid && std::abs(currentSnap.rawBpm - currentHostBpm) <= 0.5;
         drawDetailRow("FL Tempo",
                       juce::String(juce::roundToInt(currentHostBpm)) + (matched ? " MATCH" : ""),
                       matched ? GlassStyle::accentSage : GlassStyle::textSecondary);
@@ -965,8 +1007,13 @@ void GlassKeyAudioProcessorEditor::paintSettingsPage(juce::Graphics& g)
         g.drawText("Capture Source Mode", hdr.removeFromTop(15.0f), juce::Justification::centredLeft, false);
         g.setColour(GlassStyle::textMuted);
         g.setFont(GlassStyle::uiFont(10.5f, false));
-        g.drawText("Active: " + currentCapture.activeSourceName + " (" + currentCapture.detailMessage + ")",
-                   hdr, juce::Justification::centredLeft, true);
+        juce::String captureDetail = "Active: " + currentCapture.activeSourceName
+                                     + " (" + currentCapture.detailMessage + ")";
+        if (currentCapture.droppedSamples > 0)
+            captureDetail << "  |  "
+                          << juce::String(static_cast<juce::int64>(currentCapture.droppedSamples))
+                          << " samples dropped - analysis is behind real audio";
+        g.drawText(captureDetail, hdr, juce::Justification::centredLeft, true);
     }
 
     GlassStyle::drawGlassPanel(g, card02Rect, 12.0f, GlassStyle::accentSage, 0.025f);
@@ -991,7 +1038,7 @@ void GlassKeyAudioProcessorEditor::paintSettingsPage(juce::Graphics& g)
         GlassStyle::drawTrackedMicroText(g, "ABOUT GLASSKEY", inner.removeFromTop(14.0f), GlassStyle::textMuted, 8.5f, 1.5f);
         g.setColour(GlassStyle::textPrimary);
         g.setFont(GlassStyle::uiFont(12.0f, true));
-        g.drawText("GlassKey v1.0.0  -  Created by Rudra Balpande", inner.removeFromTop(16.0f), juce::Justification::centredLeft, true);
+        g.drawText(juce::String("GlassKey v") + GLASSKEY_VERSION_STRING + "  -  Created by Rudra Balpande", inner.removeFromTop(16.0f), juce::Justification::centredLeft, true);
         g.setColour(GlassStyle::textMuted);
         g.setFont(GlassStyle::uiFont(10.0f, false));
         g.drawText("Licensed under GNU AGPLv3 / GPLv3  |  VST3 & Standalone for Windows", inner, juce::Justification::centredLeft, true);

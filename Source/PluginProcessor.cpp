@@ -64,20 +64,31 @@ void GlassKeyAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
     {
         const int numSamples = buffer.getNumSamples();
         const int numChannels = buffer.getNumChannels();
-        if (numSamples > 0 && numChannels > 0 && static_cast<int>(mixerMonoScratch.size()) >= numSamples)
+        const int scratchSize = static_cast<int>(mixerMonoScratch.size());
+
+        if (numSamples > 0 && numChannels > 0 && scratchSize > 0)
         {
             ringBuffer.setSampleRate(getSampleRate());
             const float invCh = 1.0f / static_cast<float>(numChannels);
-            for (int i = 0; i < numSamples; ++i)
-                mixerMonoScratch[i] = 0.0f;
 
-            for (int ch = 0; ch < numChannels; ++ch)
+            // Mix down in scratch-sized chunks instead of requiring the whole block
+            // to fit. A host that hands us a larger block than prepareToPlay()
+            // announced used to have the entire block dropped (no analysis at all),
+            // and resizing here would allocate on the audio thread.
+            for (int offset = 0; offset < numSamples; offset += scratchSize)
             {
-                const float* chPtr = buffer.getReadPointer(ch);
-                for (int i = 0; i < numSamples; ++i)
-                    mixerMonoScratch[i] += chPtr[i] * invCh;
+                const int chunk = std::min(scratchSize, numSamples - offset);
+                std::fill_n(mixerMonoScratch.begin(), chunk, 0.0f);
+
+                for (int ch = 0; ch < numChannels; ++ch)
+                {
+                    const float* chPtr = buffer.getReadPointer(ch) + offset;
+                    for (int i = 0; i < chunk; ++i)
+                        mixerMonoScratch[static_cast<size_t>(i)] += chPtr[i] * invCh;
+                }
+
+                ringBuffer.push(mixerMonoScratch.data(), chunk);
             }
-            ringBuffer.push(mixerMonoScratch.data(), numSamples);
         }
     }
     // Pass audio through completely unmodified.

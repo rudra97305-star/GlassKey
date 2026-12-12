@@ -27,7 +27,10 @@ private:
     void timerCallback() override;
     void showSourceMenu(juce::Component* target);
     void setActiveTab(ActiveTab tab);
-    void applyCompactMode(bool compact);
+    // forceGeometry == true applies the window size even if the compact state did
+    // not change (constructor only); tab switches must not resize the window.
+    void applyCompactMode(bool compact, bool forceGeometry = false);
+    void updateRailLockVisibility();
     void copyToClipboard(const juce::String& text, const juce::String& toastMessage);
     void triggerDetectAction();
 
@@ -49,6 +52,7 @@ private:
 
     ActiveTab activeTab = ActiveTab::Studio;
     bool compactMode = false;
+    int ticksSinceHistoryRefresh = 0;
 
     // Left Rail navigation & quick mode
     GlassPillButton navStudioButton   { "Studio", GlassPillButton::Style::SidebarNav };

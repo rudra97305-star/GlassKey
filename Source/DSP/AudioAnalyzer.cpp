@@ -83,36 +83,11 @@ void AudioAnalyzer::startDetection()
     // If running synchronously offline (thread not running), reset inline immediately.
     if (!isThreadRunning())
     {
-        keyDetector.reset();
-        bpmDetector.reset();
-        std::fill(slidingWindow.begin(), slidingWindow.end(), 0.0f);
-        samplesSinceBpmHop = 0;
-        samplesSinceKeyHop = 0;
-        silentSeconds = 0.0;
-        activeSeconds = 0.0;
-        wasInExtendedSilence = false;
-        hasValidHold = false;
-        pushedCurrentTrackToHistory = false;
-        sessionBpmVotes.clear();
-        sessionKeyVotes.fill(0.0);
-        sessionMaxKeyScore = 0.0f;
-        ++trackGenId;
-        clearTapTempo();
-        lockedFlag.store(false, std::memory_order_release);
-        currentPhase.store(static_cast<int>(DetectionPhase::WaitingForAudio), std::memory_order_release);
-
-        std::lock_guard<std::mutex> lock(stateMutex);
-        const float dur = detectDurationSec.load(std::memory_order_acquire);
-        const float mult = bpmMultiplier.load(std::memory_order_acquire);
-        snapshot = AnalysisSnapshot {};
-        snapshot.analysisMode = AnalysisMode::WindowedConclusion;
-        snapshot.phase = DetectionPhase::WaitingForAudio;
-        snapshot.detectDurationSec = dur;
-        snapshot.bpmMultiplier = mult;
-        snapshot.trackGenerationId = trackGenId;
+        beginDetectionReset();
         return;
     }
 
+    pendingReset.store(false, std::memory_order_release);
     pendingCancelDetect.store(false, std::memory_order_release);
     pendingEarlyConclude.store(false, std::memory_order_release);
     pendingStartDetect.store(true, std::memory_order_release);
@@ -163,14 +138,30 @@ bool AudioAnalyzer::isLocked() const noexcept
 
 void AudioAnalyzer::resetAnalysis()
 {
-    pendingReset.store(true, std::memory_order_release);
+    // KeyDetector/BpmDetector own std::deque/std::array state that the analysis
+    // thread indexes while it runs, so this thread must not touch it. Hand the
+    // reset over to the analysis thread and return immediately.
+    if (isThreadRunning())
+    {
+        pendingReset.store(true, std::memory_order_release);
+        return;
+    }
+
+    resetToIdleState();
+}
+
+void AudioAnalyzer::resetDspState()
+{
     keyDetector.reset();
     bpmDetector.reset();
     std::fill(slidingWindow.begin(), slidingWindow.end(), 0.0f);
     samplesSinceBpmHop = 0;
     samplesSinceKeyHop = 0;
+    decimationCounter = 0;
+    decimationAccum = 0.0;
     silentSeconds = 0.0;
     activeSeconds = 0.0;
+    loudnessReference = 0.0f;
     wasInExtendedSilence = false;
     hasValidHold = false;
     pushedCurrentTrackToHistory = false;
@@ -178,25 +169,55 @@ void AudioAnalyzer::resetAnalysis()
     sessionKeyVotes.fill(0.0);
     sessionMaxKeyScore = 0.0f;
     ++trackGenId;
+}
 
-    clearTapTempo();
-
+void AudioAnalyzer::resetToIdleState()
+{
     const auto mode = getAnalysisMode();
-    const auto resetPhase = (mode == AnalysisMode::WindowedConclusion) ? DetectionPhase::Ready : DetectionPhase::Detecting;
-    currentPhase.store(static_cast<int>(resetPhase), std::memory_order_release);
+    const auto idlePhase = (mode == AnalysisMode::WindowedConclusion) ? DetectionPhase::Ready
+                                                                     : DetectionPhase::Detecting;
+    resetDspState();
+    clearTapTempo();
+    publishResetSnapshot(idlePhase, true);
+}
+
+void AudioAnalyzer::beginDetectionReset()
+{
+    resetDspState();
+    clearTapTempo();
+    lockedFlag.store(false, std::memory_order_release);
+    publishResetSnapshot(DetectionPhase::WaitingForAudio, false);
+
+    // A Detect click always implies the windowed workflow, whether or not the
+    // caller just switched modes via setAnalysisMode().
+    std::lock_guard<std::mutex> lock(stateMutex);
+    snapshot.analysisMode = AnalysisMode::WindowedConclusion;
+}
+
+void AudioAnalyzer::publishResetSnapshot(DetectionPhase phase, bool preserveLock)
+{
+    const auto mode = getAnalysisMode();
+    const float dur = detectDurationSec.load(std::memory_order_acquire);
+    const float mult = bpmMultiplier.load(std::memory_order_acquire);
+    const bool wasLocked = preserveLock && lockedFlag.load(std::memory_order_acquire);
+
+    currentPhase.store(static_cast<int>(phase), std::memory_order_release);
 
     std::lock_guard<std::mutex> lock(stateMutex);
-    const bool wasLocked = lockedFlag.load(std::memory_order_acquire);
-    const float mult = bpmMultiplier.load(std::memory_order_acquire);
-    const float dur = detectDurationSec.load(std::memory_order_acquire);
     snapshot = AnalysisSnapshot {};
     snapshot.analysisMode = mode;
-    snapshot.phase = resetPhase;
+    snapshot.phase = phase;
     snapshot.detectDurationSec = dur;
     snapshot.isLocked = wasLocked;
     snapshot.bpmMultiplier = mult;
     snapshot.trackGenerationId = trackGenId;
-    pendingReset.store(false, std::memory_order_release);
+}
+
+void AudioAnalyzer::drainRingBuffer()
+{
+    constexpr int kDrainBlock = 2048;
+    float scratch[kDrainBlock];
+    while (ringBuffer.pop(scratch, kDrainBlock) > 0) {}
 }
 
 void AudioAnalyzer::setBpmMultiplier(float mult)
@@ -204,9 +225,12 @@ void AudioAnalyzer::setBpmMultiplier(float mult)
     const float clamped = (mult < 0.75f) ? 0.5f : (mult > 1.5f ? 2.0f : 1.0f);
     bpmMultiplier.store(clamped, std::memory_order_release);
     std::lock_guard<std::mutex> lock(stateMutex);
+    const float previousMultiplier = snapshot.bpmMultiplier > 0.0f ? snapshot.bpmMultiplier : 1.0f;
     snapshot.bpmMultiplier = clamped;
     if (snapshot.rawBpm > 0.0f)
         snapshot.displayBpm = static_cast<float>(juce::roundToInt(snapshot.rawBpm * clamped));
+    if (snapshot.alternateBpm > 0.0f)
+        snapshot.alternateBpm = snapshot.alternateBpm / previousMultiplier * clamped;
 }
 
 float AudioAnalyzer::getBpmMultiplier() const noexcept
@@ -318,44 +342,18 @@ void AudioAnalyzer::run()
 
     while (!threadShouldExit())
     {
-        if (pendingReset.load(std::memory_order_acquire))
+        if (pendingReset.exchange(false, std::memory_order_acq_rel))
         {
-            wait(10);
+            drainRingBuffer();
+            resetToIdleState();
             continue;
         }
 
         if (pendingStartDetect.exchange(false, std::memory_order_acq_rel))
         {
             // Drain stale samples currently sitting in ring buffer before starting fresh 12s capture.
-            while (ringBuffer.pop(chunk.data(), static_cast<int>(chunk.size())) > 0) {}
-
-            keyDetector.reset();
-            bpmDetector.reset();
-            std::fill(slidingWindow.begin(), slidingWindow.end(), 0.0f);
-            samplesSinceBpmHop = 0;
-            samplesSinceKeyHop = 0;
-            silentSeconds = 0.0;
-            activeSeconds = 0.0;
-            wasInExtendedSilence = false;
-            hasValidHold = false;
-            pushedCurrentTrackToHistory = false;
-            sessionBpmVotes.clear();
-            sessionKeyVotes.fill(0.0);
-            sessionMaxKeyScore = 0.0f;
-            ++trackGenId;
-            clearTapTempo();
-            lockedFlag.store(false, std::memory_order_release);
-            currentPhase.store(static_cast<int>(DetectionPhase::WaitingForAudio), std::memory_order_release);
-
-            std::lock_guard<std::mutex> lock(stateMutex);
-            const float dur = detectDurationSec.load(std::memory_order_acquire);
-            const float mult = bpmMultiplier.load(std::memory_order_acquire);
-            snapshot = AnalysisSnapshot {};
-            snapshot.analysisMode = AnalysisMode::WindowedConclusion;
-            snapshot.phase = DetectionPhase::WaitingForAudio;
-            snapshot.detectDurationSec = dur;
-            snapshot.bpmMultiplier = mult;
-            snapshot.trackGenerationId = trackGenId;
+            drainRingBuffer();
+            beginDetectionReset();
         }
 
         if (pendingCancelDetect.exchange(false, std::memory_order_acq_rel))
@@ -468,7 +466,22 @@ void AudioAnalyzer::processDecimatedSamples(const float* samples, int numSamples
                                             (phase == DetectionPhase::WaitingForAudio) ||
                                             (phase == DetectionPhase::Detecting);
 
-            if (rms > 0.0012f)
+            // Activity gate. An absolute threshold alone fails in both directions:
+            // a perfectly good signal from a tab or game turned down to -40 dBFS
+            // reads as silence (so nothing is ever analysed), while an absolute
+            // threshold low enough for it would also analyse a noisy idle device.
+            // Track a slow peak-follower of the recent level instead and treat a
+            // hop as active when it is within ~27 dB of that reference, with a very
+            // low absolute floor (-100 dBFS) so digital silence still reads silent.
+            // The floor has to sit below the quietest real material, otherwise the
+            // gaps between quiet hits are gated out and the ODF loses its time grid.
+            constexpr float kNoiseFloorRms = 1.0e-5f;   // ~ -100 dBFS: digital silence and idle capture only
+            constexpr double kLevelReferenceTau = 2.5;  // seconds
+            loudnessReference = std::max(rms, loudnessReference * static_cast<float>(std::exp(-hopDur / kLevelReferenceTau)));
+            const float relativeFloor = loudnessReference * 0.045f; // ~ -27 dB
+            const bool hopIsActive = rms > std::max(kNoiseFloorRms, relativeFloor);
+
+            if (hopIsActive)
             {
                 if (mode == AnalysisMode::WindowedConclusion && phase == DetectionPhase::WaitingForAudio)
                     currentPhase.store(static_cast<int>(DetectionPhase::Detecting), std::memory_order_release);
@@ -624,7 +637,8 @@ void AudioAnalyzer::finalizeWindowedConclusion()
     // 2. Consensus BPM across all tempogram estimates in the 10-15s window.
     float concludedBpm = finalBpmOut.valid ? finalBpmOut.rawBpm : 0.0f;
     float concludedBpmConf = finalBpmOut.confidence;
-    float concludedAltBpm = finalBpmOut.alternateBpm;
+    // Keep the runner-up tempo in the same units as displayBpm (multiplier applied).
+    float concludedAltBpm = finalBpmOut.alternateBpm > 0.0f ? finalBpmOut.alternateBpm * mult : 0.0f;
 
     if (!sessionBpmVotes.empty())
     {
@@ -875,7 +889,7 @@ void AudioAnalyzer::publishSnapshot(float rms, float peak, const KeyAnalysisOutp
         snapshot.rawBpm = bpmOut.rawBpm;
         snapshot.displayBpm = static_cast<float>(juce::roundToInt(bpmOut.rawBpm * mult));
         snapshot.bpmConfidence = bpmOut.confidence;
-        snapshot.alternateBpm = bpmOut.alternateBpm;
+        snapshot.alternateBpm = bpmOut.alternateBpm > 0.0f ? bpmOut.alternateBpm * mult : 0.0f;
         snapshot.usingTapTempo = false;
         hasValidHold = true;
     }

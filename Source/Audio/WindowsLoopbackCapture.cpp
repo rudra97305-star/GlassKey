@@ -71,10 +71,16 @@ private:
 class ProcessLoopbackCompletionHandler final : public IActivateAudioInterfaceCompletionHandler
 {
 public:
-    explicit ProcessLoopbackCompletionHandler(HANDLE completionEventHandle)
-        : eventHandle(completionEventHandle)
+    // The handler owns its completion event. ActivateAudioInterfaceAsync may
+    // invoke ActivateCompleted() on a COM thread after the caller has given up
+    // waiting, so the caller must never close the handle itself - it is closed
+    // here, when the last reference (ours or the async operation's) is dropped.
+    ProcessLoopbackCompletionHandler()
+        : eventHandle(CreateEventW(nullptr, FALSE, FALSE, nullptr))
     {
     }
+
+    HANDLE getEvent() const noexcept { return eventHandle; }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
     {
@@ -134,7 +140,11 @@ public:
     ComPtr<IAudioClient> takeClient() noexcept { return std::move(activatedClient); }
 
 private:
-    ~ProcessLoopbackCompletionHandler() = default;
+    ~ProcessLoopbackCompletionHandler()
+    {
+        if (eventHandle != nullptr)
+            CloseHandle(eventHandle);
+    }
 
     std::atomic<long> refCount { 1 };
     HANDLE eventHandle = nullptr;
@@ -155,6 +165,7 @@ struct ActiveCaptureSession
     uint16_t channels = 2;
     uint16_t bitsPerSample = 32;
     bool isFloat = true;
+    bool formatSupported = true;   // false => convertSampleToMono() cannot read this format
 
     ~ActiveCaptureSession()
     {
@@ -170,11 +181,15 @@ struct ActiveCaptureSession
 void parseWaveFormat(const WAVEFORMATEX* fmt, ActiveCaptureSession& session)
 {
     if (fmt == nullptr)
+    {
+        session.formatSupported = false;
         return;
+    }
 
     session.sampleRate = static_cast<double>(fmt->nSamplesPerSec);
     session.channels = std::max<uint16_t>(1, fmt->nChannels);
     session.bitsPerSample = fmt->wBitsPerSample;
+    session.formatSupported = true;
 
     if (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT)
     {
@@ -184,11 +199,37 @@ void parseWaveFormat(const WAVEFORMATEX* fmt, ActiveCaptureSession& session)
              fmt->cbSize >= (sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)))
     {
         const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
-        session.isFloat = (ext->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+        if (ext->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)
+        {
+            session.isFloat = true;
+        }
+        else if (ext->SubFormat == KSDATAFORMAT_SUBTYPE_PCM)
+        {
+            session.isFloat = false;
+        }
+        else
+        {
+            // e.g. an encoded/bitstream endpoint (Dolby, DTS) that reports channel
+            // counts and bit depths we cannot interpret as raw PCM.
+            session.isFloat = false;
+            session.formatSupported = false;
+        }
+    }
+    else if (fmt->wFormatTag == WAVE_FORMAT_PCM)
+    {
+        session.isFloat = false;
     }
     else
     {
+        // Any other compressed format: we would emit pure silence from it.
         session.isFloat = false;
+        session.formatSupported = false;
+    }
+
+    if (session.isFloat ? (session.bitsPerSample != 32)
+                        : (session.bitsPerSample != 16 && session.bitsPerSample != 24 && session.bitsPerSample != 32))
+    {
+        session.formatSupported = false;
     }
 }
 
@@ -198,13 +239,12 @@ bool createProcessLoopbackSession(uint32_t targetPid, ActiveCaptureSession& out,
     if (targetPid == 0)
         return false;
 
-    HANDLE readyEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (readyEvent == nullptr)
-        return false;
-
-    auto* handler = new ProcessLoopbackCompletionHandler(readyEvent);
+    auto* handler = new ProcessLoopbackCompletionHandler();
     ComPtr<ProcessLoopbackCompletionHandler> handlerRef;
     handlerRef.reset(handler);
+
+    if (handler->getEvent() == nullptr)
+        return false;
 
     AUDIOCLIENT_ACTIVATION_PARAMS params {};
     params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
@@ -224,13 +264,11 @@ bool createProcessLoopbackSession(uint32_t targetPid, ActiveCaptureSession& out,
                                         handler,
                                         asyncOp.put());
     if (FAILED(outHr))
-    {
-        CloseHandle(readyEvent);
         return false;
-    }
 
-    const DWORD waitRes = WaitForSingleObject(readyEvent, 2500);
-    CloseHandle(readyEvent);
+    // If this times out the handler stays alive through the async operation's
+    // reference; it will close its own event once that reference is released.
+    const DWORD waitRes = WaitForSingleObject(handler->getEvent(), 2500);
     if (waitRes != WAIT_OBJECT_0)
     {
         outHr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
@@ -350,6 +388,15 @@ bool createDeviceLoopbackSession(const juce::String& deviceId,
         return false;
     out.ownsCoTaskFormat = true;
 
+    // Reject formats we cannot downmix instead of starting a session that can
+    // only ever produce digital silence (which looks like "Waiting for audio").
+    parseWaveFormat(out.mixFormat, out);
+    if (!out.formatSupported)
+    {
+        outHr = AUDCLNT_E_UNSUPPORTED_FORMAT;
+        return false;
+    }
+
     // Polling mode (10ms) for device loopback is universally compatible across hardware & virtual audio drivers.
     outHr = out.audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                         AUDCLNT_STREAMFLAGS_LOOPBACK,
@@ -370,7 +417,6 @@ bool createDeviceLoopbackSession(const juce::String& deviceId,
 
     out.isProcessLoopback = false;
     out.isEventDriven = false;
-    parseWaveFormat(out.mixFormat, out);
     return true;
 }
 
@@ -560,8 +606,17 @@ void WindowsLoopbackCapture::captureThreadMain()
             desiredDeviceId = targetDeviceId;
         }
 
+        // Enumerating every process and every audio session twice a second is
+        // real work on the capture thread (which must also drain WASAPI on time).
+        // While a session is actually producing audio there is nothing to switch
+        // to, so back off to 2 s and only poll fast when we are looking for a
+        // source or the config just changed.
+        const bool sessionIsLive = (session != nullptr) &&
+                                   ((now - lastSignalTime) < std::chrono::milliseconds(1000));
+        const auto enumInterval = sessionIsLive ? std::chrono::milliseconds(2000)
+                                                : std::chrono::milliseconds(500);
         const bool refreshEnum = configDirty.load(std::memory_order_acquire) ||
-                                 (now - lastEnumTime) > std::chrono::milliseconds(500);
+                                 (now - lastEnumTime) > enumInterval;
 
         if (refreshEnum)
         {
@@ -675,7 +730,11 @@ void WindowsLoopbackCapture::captureThreadMain()
         }
 
         // Decide whether we need to rebuild the WASAPI capture session.
-        bool needRebuild = configDirty.exchange(false, std::memory_order_acq_rel) ||
+        // configDirty is deliberately NOT cleared here: the rebuild below is
+        // throttled, and clearing it now would drop a config change that arrives
+        // while we are waiting the throttle out.
+        const bool configChanged = configDirty.load(std::memory_order_acquire);
+        bool needRebuild = configChanged ||
                            (activeMode != desiredMode) ||
                            (!session);
 
@@ -712,6 +771,7 @@ void WindowsLoopbackCapture::captureThreadMain()
         if (needRebuild && (now - lastReconnectAttempt) > std::chrono::milliseconds(350))
         {
             lastReconnectAttempt = now;
+            configDirty.store(false, std::memory_order_release);
             session.reset();
             activeMode = desiredMode;
             attachedPid = 0;
@@ -890,6 +950,7 @@ void WindowsLoopbackCapture::captureThreadMain()
         {
             std::lock_guard<std::mutex> lock(statusMutex);
             currentStatus.hasLiveSignal = (afterNow - lastSignalTime) < std::chrono::milliseconds(600);
+            currentStatus.droppedSamples = ringBuffer.getDroppedSamples();
         }
     }
 

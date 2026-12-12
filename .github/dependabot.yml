@@ -1,0 +1,15 @@
+# Dependabot keeps the supply chain of the build itself fresh. The JUCE pin is
+# deliberately *not* managed here: the DSP is tuned against 8.0.6 and upgrading
+# it is a tested, deliberate change (see CONTRIBUTING.md), not an automatic one.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "ci"
+    groups:
+      actions:
+        patterns: ["*"]
