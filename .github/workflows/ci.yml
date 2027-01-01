@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
@@ -41,7 +41,7 @@ jobs:
       # third_party/JUCE when it exists and only falls back to FetchContent.
       - name: Cache JUCE ${{ env.JUCE_VERSION }}
         id: juce-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: third_party/JUCE
           key: juce-${{ env.JUCE_VERSION }}-${{ runner.os }}
@@ -121,7 +121,7 @@ jobs:
           - sanitizer: thread
             flags: -fsanitize=thread
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
@@ -132,7 +132,7 @@ jobs:
 
       - name: Cache JUCE ${{ env.JUCE_VERSION }}
         id: juce-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: third_party/JUCE
           key: juce-${{ env.JUCE_VERSION }}-${{ runner.os }}
@@ -206,11 +206,11 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Cache JUCE ${{ env.JUCE_VERSION }}
         id: juce-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: third_party/JUCE
           key: juce-${{ env.JUCE_VERSION }}-${{ runner.os }}
@@ -271,7 +271,7 @@ jobs:
           exit $code
 
       - name: Upload VST3
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: GlassKey-vst3-windows-x64
           path: build/GlassKey_artefacts/Release/VST3/GlassKey.vst3/**
